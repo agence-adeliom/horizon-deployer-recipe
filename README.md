@@ -547,11 +547,57 @@ partielle (`10.1`), avec un masque éventuel (`/24`). Une liste séparée par de
 nom d'hôte ou une chaîne vide sont refusés. `http-auth:setup` refuse avant toute question.
 Au déploiement, `deploy:http-auth` fait échouer le déploiement avant la bascule.
 
-**IP du serveur.** Derrière un proxy (Cloudflare, frontal d'hébergeur), une IP détectée peut
-être celle du proxy. Le récapitulatif les affiche pour cette raison, et
-`http_auth_allow_ips` permet de corriger. Les déploiements reprennent les IP du bloc en
-ligne, seul endroit où les IP détectées par la sonde sont conservées. Une IP retirée de
-`http_auth_allow_ips` garde donc son accès jusqu'au prochain `dep http-auth:setup`.
+**IP du serveur.** Le récapitulatif affiche les IP détectées pour le serveur. Les
+déploiements reprennent les IP du bloc en ligne, seul endroit où les IP détectées par la
+sonde sont conservées. Une IP retirée de `http_auth_allow_ips` garde donc son accès jusqu'au
+prochain `dep http-auth:setup`.
+
+**Reverse proxy et Apache en conteneur.** Derrière un reverse proxy (Traefik, Nginx,
+frontal d'hébergeur), Apache voit tous les visiteurs avec l'adresse du proxy. Une ligne
+`Require ip` qui la contiendrait ouvrirait le site à tout le monde. `http-auth:setup` le
+détecte : la sonde est aussi interrogée depuis le poste local, et si le serveur voit ce
+poste avec la même adresse que ses propres requêtes, la tâche refuse sans rien écrire. Il
+faut alors déclarer le proxy dans l'inventaire :
+
+```yaml
+hosts:
+  staging:
+    http_auth: true
+    # Adresse (ou réseau) du proxy telle qu'Apache la voit dans REMOTE_ADDR.
+    http_auth_proxy_ips: ['172.18.0.1']
+    # Apache dans un conteneur qui monte deploy_path sous /app : chemin du .htpasswd vu
+    # par Apache, écrit dans AuthUserFile. Le fichier reste écrit dans http_auth_htpasswd.
+    http_auth_htpasswd_web: /app/shared/.htpasswd
+    # WP-Cron appelle le site depuis le conteneur, avec une adresse qui peut changer.
+    http_auth_except_paths: ['/.well-known/acme-challenge/', '/wp/wp-cron.php']
+```
+
+Avec `http_auth_proxy_ips`, les IP autorisées (serveur, `http_auth_allow_ips`) ne sont plus
+comparées à `REMOTE_ADDR`, mais au **dernier** élément de `X-Forwarded-For`, celui qu'ajoute
+le proxy. Le bloc exige aussi que la requête vienne du proxy :
+
+```apache
+Require ip 127.0.0.1 ::1
+Require expr "(-R '172.18.0.1') && %{HTTP:X-Forwarded-For} =~ m#(^|,)[ ]*203\.0\.113\.10$#"
+```
+
+Un `X-Forwarded-For` forgé par le client reste en tête de la liste et ne passe pas. Une
+requête qui ne vient pas du proxy, ou sans cet en-tête, retombe sur les identifiants. La
+sonde lit alors les IP du serveur dans `X-Forwarded-For`, et la tâche refuse encore si :
+
+- l'adresse que le serveur voit pour le poste local ne correspond à aucun élément de
+  `http_auth_proxy_ips` ;
+- le proxy ne transmet pas `X-Forwarded-For` ;
+- le poste local et le serveur ont le même `X-Forwarded-For` (même réseau de sortie).
+
+Derrière un proxy, `http_auth_allow_ips` n'admet que des adresses complètes : une
+expression régulière ne couvre pas proprement un masque. Un masque nul (`/0`) est refusé
+dans `http_auth_proxy_ips`, car Apache le rejette (erreur 500).
+
+Les écritures (`.htpasswd`, bloc, sonde) passent par le compte SSH de l'hôte. Si le site
+appartient à l'utilisateur d'Apache après le déploiement, il faut rendre les fichiers à ce
+compte autour de `http-auth:setup`, `http-auth:update`, `http-auth:remove` et
+`deploy:http-auth`, par des `before()` et `after()` dans le `deploy.php` du projet.
 
 **Garde-fou production.** `http-auth:setup` et `http-auth:update` refusent un hôte que
 WordPress considère en production. Le type d'environnement se lit dans `shared/.env`,
@@ -588,8 +634,9 @@ mot de passe. Le bloc désigne le `.htpasswd` par son chemin, qui ne change pas 
 
 - Elle refuse sans installation existante (`.htpasswd` ou bloc absent) et renvoie vers
   `http-auth:setup`.
-- Elle refuse si l'`AuthUserFile` du bloc diffère de `http_auth_htpasswd` (réglage modifié
-  depuis l'installation). Relancer `http-auth:setup` aligne le bloc.
+- Elle refuse si l'`AuthUserFile` du bloc diffère de `http_auth_htpasswd_web` (réglage
+  modifié depuis l'installation ; il vaut `http_auth_htpasswd` par défaut). Relancer
+  `http-auth:setup` aligne le bloc.
 - Elle refuse si un `.htpasswd.bak` est présent. Cette copie, laissée par une exécution
   interrompue, est la seule trace des identifiants précédents. Il faut la remettre en place
   ou la supprimer à la main, puis relancer la tâche.
@@ -618,7 +665,9 @@ Limites connues :
 - **Mots de passe d'application WordPress** : ils passent eux aussi par l'en-tête
   `Authorization: Basic`, en conflit avec l'authentification HTTP. Une intégration qui en
   dépend doit passer par `http_auth_except_paths` ou `http_auth_allow_ips`.
-- **Proxy en frontal** : une IP détectée peut être celle du proxy (voir plus haut).
+- **Proxy en frontal** : à déclarer dans `http_auth_proxy_ips` (voir « Reverse proxy et
+  Apache en conteneur »). Le refus de `setup` suppose que le poste local et le serveur
+  sortent par des adresses différentes.
 - **IPv4 et IPv6** : la sonde mesure les deux familles depuis le serveur. Une famille que le
   serveur ne joint pas sur sa propre URL (DNS sans enregistrement, pare-feu) n'est pas
   détectée. Ses IP se déclarent alors dans `http_auth_allow_ips`.
@@ -940,8 +989,10 @@ Surchargeable depuis `deploy.php` ou l'inventaire, **après** le `require_once`.
 | `http_auth_realm` | `Accès restreint` | Texte affiché par le navigateur dans la fenêtre d'identification (`AuthName`). Sans `\` ni saut de ligne |
 | `http_auth_htaccess` | `web/.htaccess` | `.htaccess` qui reçoit le bloc, relatif à la release. Pour un WordPress classique : `.htaccess` |
 | `http_auth_htpasswd` | `{{deploy_path}}/shared/.htpasswd` | `.htpasswd` sur le serveur, hors de la racine publique |
+| `http_auth_htpasswd_web` | `{{http_auth_htpasswd}}` | Chemin du même `.htpasswd` tel qu'Apache le voit, écrit dans `AuthUserFile`. Diffère quand Apache tourne dans un conteneur (`/app/shared/.htpasswd`) |
 | `http_auth_except_paths` | `['/.well-known/acme-challenge/']` | Préfixes d'URL servis sans authentification (renouvellement Let's Encrypt, webhooks). Sans `#` ni saut de ligne |
-| `http_auth_allow_ips` | `[]` | IP servies sans authentification, en plus de `127.0.0.1`, `::1` et des IP détectées pour le serveur. Une adresse ou un réseau par élément (`203.0.113.10`, `10.1`, `198.51.100.0/24`) |
+| `http_auth_allow_ips` | `[]` | IP servies sans authentification, en plus de `127.0.0.1`, `::1` et des IP détectées pour le serveur. Une adresse ou un réseau par élément (`203.0.113.10`, `10.1`, `198.51.100.0/24`). Derrière un proxy, adresses complètes seulement |
+| `http_auth_proxy_ips` | `[]` | Adresses ou réseaux du reverse proxy placé devant Apache, tels qu'Apache les voit dans `REMOTE_ADDR`. Les IP autorisées sont alors comparées au dernier élément de `X-Forwarded-For` |
 | `transfer_update_db` | `true` | Accroche `wp:update-db` à `deploy:success`. À `false`, la tâche ne fait rien, même lancée à la main |
 | `transfer_wp_php_args` | `-d 'error_reporting=E_ALL & ~E_DEPRECATED & ~E_USER_DEPRECATED'` | Options PHP du `wp-cli.phar` installé par le recipe : masque par défaut les notices de dépréciation qu'une bibliothèque ancienne émet à chaque appel WP-CLI sous PHP 8+. `''` pour garder la configuration PHP du serveur. Sans effet quand `wp` est trouvé dans le PATH |
 | `transfer_search_replace_skip_tables` | `*_wf*` | Tables exclues du search-replace (jokers acceptés) |
