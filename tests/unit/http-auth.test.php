@@ -30,6 +30,12 @@ function httpAuthBlocsMalFormes(): array
     ];
 }
 
+/** Champs historiques du résultat de httpAuthProbe() : statut, code et IP du serveur. */
+function httpAuthSondeTest(array $resultat): array
+{
+    return array_intersect_key($resultat, ['status' => true, 'code' => true, 'ips' => true]);
+}
+
 cas('réglages par défaut de l\'authentification HTTP', static function (): void {
     $h = hote('http-auth-defauts');
     $attendues = [
@@ -40,6 +46,8 @@ cas('réglages par défaut de l\'authentification HTTP', static function (): voi
         'http_auth_htpasswd' => '/srv/' . $h->getAlias() . '/shared/.htpasswd',
         'http_auth_except_paths' => ['/.well-known/acme-challenge/'],
         'http_auth_allow_ips' => [],
+        'http_auth_htpasswd_web' => '/srv/' . $h->getAlias() . '/shared/.htpasswd',
+        'http_auth_proxy_ips' => [],
     ];
 
     foreach ($attendues as $cle => $valeur) {
@@ -397,13 +405,13 @@ cas('httpAuthProbe : curl distant en échec ou sortie qui n\'est pas une IP', st
     Shell::quand('/^curl -q -sS -o /', '401', 'local');
     Shell::quand('/^curl -fsS /', new \RuntimeException('curl: (22) 403'));
 
-    verifie('exception : ok sans IP', httpAuthProbe($h, '/srv/s/current/web', 'https://site.test'), ['status' => 'ok', 'code' => 401, 'ips' => []]);
+    verifie('exception : ok sans IP', httpAuthSondeTest(httpAuthProbe($h, '/srv/s/current/web', 'https://site.test')), ['status' => 'ok', 'code' => 401, 'ips' => []]);
     uneCommande('exception : dossier supprimé', '/rm -rf .*horizon-http-auth-/');
 
     Shell::reinitialiser();
     Shell::quand('/^curl -q -sS -o /', '401', 'local');
     Shell::quand('/^curl -fsS /', '<html>Erreur</html>');
-    verifie('pas une IP : ok sans IP', httpAuthProbe($h, '/srv/s/current/web', 'https://site.test'), ['status' => 'ok', 'code' => 401, 'ips' => []]);
+    verifie('pas une IP : ok sans IP', httpAuthSondeTest(httpAuthProbe($h, '/srv/s/current/web', 'https://site.test')), ['status' => 'ok', 'code' => 401, 'ips' => []]);
 
     Shell::reinitialiser();
     Shell::quand('/^curl -q -sS -o /', '401', 'local');
@@ -432,7 +440,7 @@ cas('httpAuthProbe : IPv4 et IPv6 mesurées depuis le serveur, famille absente i
         Shell::quand('/^curl -fsS -4 /', $v4);
         Shell::quand('/^curl -fsS -6 /', $v6);
 
-        verifie("$libelle : résultat", httpAuthProbe($h, '/srv/s/current/web', 'https://site.test'), ['status' => 'ok', 'code' => 401, 'ips' => $attendu]);
+        verifie("$libelle : résultat", httpAuthSondeTest(httpAuthProbe($h, '/srv/s/current/web', 'https://site.test')), ['status' => 'ok', 'code' => 401, 'ips' => $attendu]);
         uneCommande("$libelle : requête IPv4", '#^curl -fsS -4 --max-time 20 \'https://site\.test/horizon-http-auth-[0-9a-f]{12}/\'$#');
         uneCommande("$libelle : requête IPv6", '#^curl -fsS -6 --max-time 20 \'https://site\.test/horizon-http-auth-[0-9a-f]{12}/\'$#');
         uneCommande("$libelle : dossier supprimé", '/rm -rf .*horizon-http-auth-/');
@@ -469,15 +477,17 @@ cas('httpAuthProbe : fichiers de la sonde sur le disque, puis supprimés (réel)
 
         return "203.0.113.10\n";
     });
+    Shell::quand('/^curl -q -fsS /', "198.51.100.20\n", 'local');
 
     $resultat = httpAuthProbe($h, $racine, 'https://site.test');
-    verifie('résultat', $resultat, ['status' => 'ok', 'code' => 401, 'ips' => ['203.0.113.10']]);
+    verifie('résultat', httpAuthSondeTest($resultat), ['status' => 'ok', 'code' => 401, 'ips' => ['203.0.113.10']]);
+    verifie('vue du poste local', $resultat['local'], ['remote' => '198.51.100.20', 'forwarded' => null]);
     verifie('un dossier de sonde', $vu['dossiers'] ?? null, 1);
     contient('.htaccess exige une authentification', $vu['htaccess'] ?? '', "AuthType Basic\n");
     contient('.htaccess désigne le .htpasswd de la sonde', $vu['htaccess'] ?? '', '/.htpasswd"');
     contient('.htaccess : utilisateur valide', $vu['htaccess'] ?? '', 'Require valid-user');
     verifie('.htpasswd vide', $vu['htpasswd'] ?? null, '');
-    verifie('index.php', $vu['index'] ?? null, "<?php echo \$_SERVER['REMOTE_ADDR'];\n");
+    verifie('index.php', $vu['index'] ?? null, httpAuthProbeIndex());
     verifie('accès ouvert avant le curl du serveur (auth héritée neutralisée)', $vu['htaccess_apres'] ?? null, "Require all granted\n");
     verifie('dossier supprimé', glob("$racine/horizon-http-auth-*"), []);
 });
@@ -501,7 +511,7 @@ cas('httpAuthProbe : suppression du dossier en échec, avertissement sans masque
     Shell::quand('/^curl -fsS /', '203.0.113.10');
     Shell::quand('/^rm -rf /', new \RuntimeException('Device busy'));
 
-    verifie('résultat conservé', httpAuthProbe($h, '/srv/s/current/web', 'https://site.test'), ['status' => 'ok', 'code' => 401, 'ips' => ['203.0.113.10']]);
+    verifie('résultat conservé', httpAuthSondeTest(httpAuthProbe($h, '/srv/s/current/web', 'https://site.test')), ['status' => 'ok', 'code' => 401, 'ips' => ['203.0.113.10']]);
     $sortie = sortie();
     contient('avertissement', $sortie, 'laissé en place');
     vrai('dossier nommé', preg_match('#/srv/s/current/web/horizon-http-auth-[0-9a-f]{12}#', $sortie) === 1);
@@ -2457,4 +2467,255 @@ cas('http-auth:setup : bloc Horizon en place et provider HttpLogin actif, relanc
     $sortie = sortie();
     absent('inactif : provider non nommé', $sortie, 'HttpLoginServiceProvider');
     absent('inactif : pas d\'avertissement non concluant', $sortie, 'non concluante');
+});
+
+/*
+ * Reverse proxy devant Apache (http_auth_proxy_ips) et chemin du .htpasswd vu par le serveur
+ * web (http_auth_htpasswd_web) : Apache en conteneur derrière Traefik, par exemple.
+ */
+
+cas('httpAuthBlock : derrière un proxy, IP autorisées comparées au dernier X-Forwarded-For', static function (): void {
+    $bloc = httpAuthBlock('/app/shared/.htpasswd', 'r', ['203.0.113.10', '2001:db8::10', '127.0.0.1'], ['/.well-known/acme-challenge/'], ['172.18.0.1', '172.18.0.1']);
+
+    contient('AuthUserFile du serveur web', $bloc, "AuthUserFile \"/app/shared/.htpasswd\"\n");
+    contient('Require ip réduit aux adresses locales', $bloc, "<RequireAny>\n    Require ip 127.0.0.1 ::1\n");
+    absent('adresse du proxy jamais en Require ip', $bloc, 'Require ip 127.0.0.1 ::1 172');
+    contient('IPv4 sur le dernier X-Forwarded-For', $bloc, '    Require expr "(-R \'172.18.0.1\') && %{HTTP:X-Forwarded-For} =~ m#(^|,)[ ]*203\.0\.113\.10$#"' . "\n");
+    contient('IPv6', $bloc, '    Require expr "(-R \'172.18.0.1\') && %{HTTP:X-Forwarded-For} =~ m#(^|,)[ ]*2001\:db8\:\:10$#"' . "\n");
+    verifie('une ligne par IP autorisée', substr_count($bloc, 'X-Forwarded-For'), 2);
+    contient('exceptions inchangées', $bloc, '    Require expr %{REQUEST_URI} =~ m#^/\.well\-known/acme\-challenge/#' . "\n");
+
+    $plusieurs = httpAuthBlock('/p', 'r', ['203.0.113.10'], [], ['172.18.0.1', '10.0.0.0/8']);
+    contient('plusieurs proxys', $plusieurs, '"(-R \'172.18.0.1\' || -R \'10.0.0.0/8\') && ');
+    contient('sans IP autorisée : locales seules', httpAuthBlock('/p', 'r', [], [], ['172.18.0.1']), "<RequireAny>\n    Require ip 127.0.0.1 ::1\n    Require valid-user\n");
+    verifie('sans proxy : bloc inchangé', httpAuthBlock('/p', 'r', ['203.0.113.10'], [], []), httpAuthBlock('/p', 'r', ['203.0.113.10'], []));
+});
+
+cas('httpAuthBlock : derrière un proxy, adresse partielle ou masque refusés, masque nul refusé', static function (): void {
+    foreach (['10.1', '203.0.113.0/24'] as $ip) {
+        leve("IP autorisée $ip", static function () use ($ip): void {
+            httpAuthBlock('/p', 'r', [$ip], [], ['172.18.0.1']);
+        }, \InvalidArgumentException::class, 'adresse complète');
+        verifie("$ip admise sans proxy", strpos(httpAuthBlock('/p', 'r', [$ip], []), "Require ip 127.0.0.1 ::1 $ip") !== false, true);
+    }
+
+    foreach (['0.0.0.0/0', '::/0', '10.0.0.0/00'] as $proxy) {
+        leve("masque nul $proxy", static function () use ($proxy): void {
+            httpAuthBlock('/p', 'r', [], [], [$proxy]);
+        }, \InvalidArgumentException::class, 'Masque nul');
+    }
+
+    foreach (['traefik', '172.18.0.1, 172.18.0.2', ''] as $proxy) {
+        leve('proxy invalide : ' . json_encode($proxy), static function () use ($proxy): void {
+            httpAuthBlock('/p', 'r', [], [], [$proxy]);
+        }, \InvalidArgumentException::class, 'http_auth_proxy_ips');
+    }
+
+    leve('saut de ligne dans un proxy', static function (): void {
+        httpAuthBlock('/p', 'r', [], [], ["172.18.0.1\nRequire all granted"]);
+    }, \InvalidArgumentException::class, 'Saut de ligne');
+});
+
+cas('httpAuthBlockIps : IP relues derrière un proxy, sans l\'adresse du proxy', static function (): void {
+    verifie('lignes X-Forwarded-For', httpAuthBlockIps(httpAuthBlock('/p', 'r', ['203.0.113.10', '2001:db8::10'], ['/x/'], ['172.18.0.1'])), ['203.0.113.10', '2001:db8::10']);
+    verifie('dans un .htaccess complet (CRLF)', httpAuthBlockIps(httpAuthInsertBlock("# BEGIN WordPress\r\n# END WordPress\r\n", httpAuthBlock('/p', 'r', ['198.51.100.7'], [], ['10.0.0.0/8']))), ['198.51.100.7']);
+    verifie('proxy sans IP autorisée', httpAuthBlockIps(httpAuthBlock('/p', 'r', [], [], ['172.18.0.1'])), []);
+});
+
+cas('httpAuthProbeSeen : REMOTE_ADDR et dernier X-Forwarded-For, valeur invalide ignorée', static function (): void {
+    $cas = [
+        "172.18.0.1\n198.51.100.30" => ['remote' => '172.18.0.1', 'forwarded' => '198.51.100.30'],
+        "203.0.113.10\n" => ['remote' => '203.0.113.10', 'forwarded' => null],
+        "203.0.113.10" => ['remote' => '203.0.113.10', 'forwarded' => null],
+        "172.18.0.1\r\n2001:db8::10\r\n" => ['remote' => '172.18.0.1', 'forwarded' => '2001:db8::10'],
+        "<html>Erreur</html>" => ['remote' => null, 'forwarded' => null],
+        "172.18.0.1\nunknown" => ['remote' => '172.18.0.1', 'forwarded' => null],
+        '' => ['remote' => null, 'forwarded' => null],
+    ];
+
+    foreach ($cas as $sortie => $attendu) {
+        verifie(json_encode($sortie), httpAuthProbeSeen((string) $sortie), $attendu);
+    }
+});
+
+cas('httpAuthProbeIndex : REMOTE_ADDR puis dernier élément de X-Forwarded-For (réel)', static function (): void {
+    $fichier = dossierTemporaire() . '/index.php';
+    file_put_contents($fichier, httpAuthProbeIndex());
+    $executer = static function (array $server) use ($fichier): string {
+        $code = '';
+
+        foreach ($server as $cle => $valeur) {
+            $code .= '$_SERVER[' . var_export($cle, true) . '] = ' . var_export($valeur, true) . ';';
+        }
+
+        return (string) shell_exec(escapeshellarg(PHP_BINARY) . ' -r ' . escapeshellarg($code . 'include ' . var_export($fichier, true) . ';'));
+    };
+
+    verifie('X-Forwarded-For forgé : dernier élément', httpAuthProbeSeen($executer(['REMOTE_ADDR' => '172.18.0.1', 'HTTP_X_FORWARDED_FOR' => '192.0.2.66, 198.51.100.30'])), ['remote' => '172.18.0.1', 'forwarded' => '198.51.100.30']);
+    verifie('sans X-Forwarded-For', httpAuthProbeSeen($executer(['REMOTE_ADDR' => '203.0.113.10'])), ['remote' => '203.0.113.10', 'forwarded' => null]);
+});
+
+cas('httpAuthIpMatches : adresse exacte, réseau IPv4 et IPv6, formes non reconnues', static function (): void {
+    $cas = [
+        ['172.18.0.1', '172.18.0.1', true],
+        ['172.18.0.2', '172.18.0.1', false],
+        ['172.18.0.5', '172.18.0.0/16', true],
+        ['172.19.0.5', '172.18.0.0/16', false],
+        ['10.200.3.4', '10.192.0.0/10', true],
+        ['10.128.0.1', '10.192.0.0/10', false],
+        ['2001:db8::5', '2001:db8::/32', true],
+        ['2001:db9::5', '2001:db8::/32', false],
+        ['172.18.0.1', '2001:db8::/32', false],
+        ['10.0.0.1', '10.1', false],
+        ['10.0.0.1', '10.0.0.0/255.0.0.0', false],
+        ['10.0.0.1', '10.0.0.0/33', false],
+        ['x', '172.18.0.1', false],
+    ];
+
+    foreach ($cas as [$ip, $spec, $attendu]) {
+        verifie("$ip dans $spec", httpAuthIpMatches($ip, $spec), $attendu);
+    }
+});
+
+cas('httpAuthProxyRefusal : proxy non déclaré, mal déclaré, sans X-Forwarded-For, même réseau', static function (): void {
+    $sonde = static function (?array $local = null, array $remote = ['172.18.0.1'], array $ips = ['172.18.0.1']): array {
+        return ['ips' => $ips, 'remote' => $remote, 'local' => $local];
+    };
+
+    verifie('sans vue du poste local', httpAuthProxyRefusal($sonde(null), []), null);
+    verifie('vue illisible', httpAuthProxyRefusal($sonde(['remote' => null, 'forwarded' => null]), []), null);
+    contient('proxy non déclaré : refus', (string) httpAuthProxyRefusal($sonde(['remote' => '172.18.0.1', 'forwarded' => '198.51.100.30']), []), 'Déclarer cette adresse dans http_auth_proxy_ips');
+    contient('adresse citée', (string) httpAuthProxyRefusal($sonde(['remote' => '172.18.0.1', 'forwarded' => null]), []), '(172.18.0.1)');
+    verifie('sans proxy, adresses distinctes : accepté', httpAuthProxyRefusal($sonde(['remote' => '198.51.100.20', 'forwarded' => null], ['203.0.113.10'], ['203.0.113.10']), []), null);
+
+    $derriere = $sonde(['remote' => '172.18.0.1', 'forwarded' => '198.51.100.30'], ['172.18.0.1'], ['203.0.113.20']);
+    verifie('proxy déclaré : accepté', httpAuthProxyRefusal($derriere, ['172.18.0.1']), null);
+    verifie('proxy déclaré en réseau : accepté', httpAuthProxyRefusal($derriere, ['172.18.0.0/16']), null);
+    contient('proxy mal déclaré : refus', (string) httpAuthProxyRefusal($derriere, ['10.9.9.9']), 'ne correspond pas');
+    contient('sans X-Forwarded-For : refus', (string) httpAuthProxyRefusal($sonde(['remote' => '172.18.0.1', 'forwarded' => null], ['172.18.0.1'], []), ['172.18.0.1']), 'ne transmet pas X-Forwarded-For');
+    contient('même X-Forwarded-For que le serveur : refus', (string) httpAuthProxyRefusal($sonde(['remote' => '172.18.0.1', 'forwarded' => '203.0.113.20'], ['172.18.0.1'], ['203.0.113.20']), ['172.18.0.1']), 'autre réseau');
+});
+
+cas('httpAuthProbe : derrière un proxy, IP du serveur lues dans X-Forwarded-For, vue du poste local', static function (): void {
+    $h = hote('http-auth-sonde-proxy');
+    Shell::quand('/^curl -q -sS -o /', '401', 'local');
+    Shell::quand('/^curl -fsS -4 /', "172.18.0.1\n203.0.113.20\n");
+    Shell::quand('/^curl -fsS -6 /', new \RuntimeException('curl: (7) Failed to connect'));
+    Shell::quand('/^curl -q -fsS /', "172.18.0.1\n198.51.100.30\n", 'local');
+
+    $avec = httpAuthProbe($h, '/srv/s/current/web', 'https://site.test', ['172.18.0.1']);
+    verifie('IP du serveur : X-Forwarded-For', $avec['ips'], ['203.0.113.20']);
+    verifie('REMOTE_ADDR du serveur', $avec['remote'], ['172.18.0.1']);
+    verifie('vue du poste local', $avec['local'], ['remote' => '172.18.0.1', 'forwarded' => '198.51.100.30']);
+    $appel = uneCommande('index.php interrogé depuis le poste local', '#^curl -q -fsS --max-time 20 \'https://site\.test/horizon-http-auth-[0-9a-f]{12}/\'$#');
+    verifie('curl local', $appel['env'] ?? null, 'local');
+
+    $sans = httpAuthProbe($h, '/srv/s/current/web', 'https://site.test');
+    verifie('sans proxy déclaré : REMOTE_ADDR', $sans['ips'], ['172.18.0.1']);
+    verifie('refus du garde-fou', httpAuthProxyRefusal($sans, []) !== null, true);
+});
+
+cas('http-auth:setup : proxy non déclaré détecté, refus sans écriture ni mot de passe', static function (): void {
+    $questions = [];
+    $h = httpAuthHoteSetup('http-auth-proxy-non-declare', [], ['secret', 'secret'], $questions);
+    httpAuthEnvTest();
+    httpAuthCurlTest(['200', '401'], '401', '200', "172.18.0.1\n203.0.113.20");
+    Shell::quand('/^curl -q -fsS /', "172.18.0.1\n198.51.100.30", 'local');
+    entree([], true, ['y']);
+    sortie();
+
+    leve('refus', static function () use ($h): void {
+        tache('http-auth:setup', $h);
+    }, \Throwable::class, 'http_auth_proxy_ips');
+    verifie('aucune écriture hors sonde', httpAuthEcrituresHorsSonde(), []);
+    verifie('aucun mot de passe demandé', $questions, []);
+    uneCommande('sonde supprimée', '/rm -rf .*horizon-http-auth-/');
+});
+
+cas('http-auth:setup : derrière un proxy, AuthUserFile du serveur web et IP en X-Forwarded-For', static function (): void {
+    $h = httpAuthHoteSetup('http-auth-proxy', [
+        'http_auth_proxy_ips' => ['172.18.0.1'],
+        'http_auth_htpasswd_web' => '/app/shared/.htpasswd',
+        'http_auth_allow_ips' => ['198.51.100.7'],
+        'http_auth_except_paths' => ['/.well-known/acme-challenge/', '/wp/wp-cron.php'],
+    ], ['secret', 'secret']);
+    httpAuthEnvTest();
+    httpAuthCurlTest(['200', '401'], '401', '200', "172.18.0.1\n203.0.113.20");
+    Shell::quand('/^curl -q -fsS /', "172.18.0.1\n198.51.100.30", 'local');
+    entree([], true, ['y']);
+    sortie();
+
+    tache('http-auth:setup', $h);
+    [$htaccess, $htpasswd] = httpAuthCheminsTest($h);
+    verifie('bloc écrit', httpAuthEcritTest($htaccess), httpAuthBlock('/app/shared/.htpasswd', 'Accès restreint', ['203.0.113.20', '198.51.100.7'], ['/.well-known/acme-challenge/', '/wp/wp-cron.php'], ['172.18.0.1']));
+    vrai('.htpasswd écrit à l\'emplacement de l\'hôte', httpAuthEcritTest($htpasswd) !== null);
+    verifie('rien d\'écrit sous /app', httpAuthEcritTest('/app/shared/.htpasswd'), null);
+});
+
+cas('http-auth:setup : proxy déclaré qui ne correspond pas, refus sans écriture', static function (): void {
+    $h = httpAuthHoteSetup('http-auth-proxy-faux', ['http_auth_proxy_ips' => ['10.9.9.9']], ['secret', 'secret']);
+    httpAuthEnvTest();
+    httpAuthCurlTest(['200', '401'], '401', '200', "172.18.0.1\n203.0.113.20");
+    Shell::quand('/^curl -q -fsS /', "172.18.0.1\n198.51.100.30", 'local');
+    entree([], true, ['y']);
+
+    leve('refus', static function () use ($h): void {
+        tache('http-auth:setup', $h);
+    }, \Throwable::class, 'ne correspond pas');
+    verifie('aucune écriture hors sonde', httpAuthEcrituresHorsSonde(), []);
+});
+
+cas('http-auth:setup : derrière un proxy, IP partielle dans http_auth_allow_ips refusée avant toute question', static function (): void {
+    $h = httpAuthHoteSetup('http-auth-proxy-partielle', ['http_auth_proxy_ips' => ['172.18.0.1'], 'http_auth_allow_ips' => ['10.1']]);
+    httpAuthEnvTest();
+    httpAuthCurlTest(['200']);
+    entree([], true, ['y']);
+
+    leve('refus', static function () use ($h): void {
+        tache('http-auth:setup', $h);
+    }, \Throwable::class, 'adresse complète');
+    aucuneCommande('aucune sonde', '/horizon-http-auth-/');
+});
+
+cas('http-auth:update : AuthUserFile comparé à http_auth_htpasswd_web', static function (): void {
+    // Bloc posé avec le chemin du serveur web : accepté, la tâche passe aux questions.
+    $h = httpAuthHoteSetup('http-auth-maj-web', ['http_auth_htpasswd_web' => '/app/shared/.htpasswd']);
+    httpAuthInstallationTest($h, "adeliom:\$2y\$10\$abc\n", httpAuthBlock('/app/shared/.htpasswd', 'Accès restreint', [], []) . "\n# BEGIN WordPress\n# END WordPress\n");
+    httpAuthEnvTest();
+    httpAuthCurlUpdateTest('200');
+    entree([], true, ['', 'n']);
+    sortie();
+
+    tache('http-auth:update', $h);
+    contient('questions posées', sortie(), 'Identifiant HTTP');
+    httpAuthAucuneEcritureUpdate('refus final');
+
+    // Bloc posé avec le chemin de l'hôte, inventaire qui déclare celui du serveur web : refus.
+    $h = httpAuthHoteSetup('http-auth-maj-web-ecart', ['http_auth_htpasswd_web' => '/app/shared/.htpasswd']);
+    Shell::reinitialiser();
+    httpAuthInstallationTest($h);
+    httpAuthEnvTest();
+    entree([], true, ['', 'y']);
+
+    leve('refus', static function () use ($h): void {
+        tache('http-auth:update', $h);
+    }, \Throwable::class, 'http_auth_htpasswd_web vaut /app/shared/.htpasswd');
+});
+
+cas('deploy:http-auth : derrière un proxy, IP relues et bloc réinjecté avec le chemin du serveur web', static function (): void {
+    $h = httpAuthHoteDeploy('http-auth-deploy-proxy', [
+        'http_auth_proxy_ips' => ['172.18.0.1'],
+        'http_auth_htpasswd_web' => '/app/shared/.htpasswd',
+        'http_auth_allow_ips' => ['198.51.100.7'],
+    ]);
+    $release = '/srv/' . $h->getAlias() . '/releases/2/web/.htaccess';
+    $wp = "# BEGIN WordPress\n# END WordPress\n";
+    httpAuthEnvTest();
+    httpAuthHtpasswdPresentTest($h);
+    httpAuthHtaccessDeployTest($h, httpAuthBlock('/app/shared/.htpasswd', 'Accès restreint', ['203.0.113.20'], [], ['172.18.0.1']) . "\n" . $wp, $wp);
+    entree([], false, []);
+
+    tache('deploy:http-auth', $h);
+    verifie('bloc réinjecté', httpAuthEcritTest($release), httpAuthBlock('/app/shared/.htpasswd', 'Accès restreint', ['203.0.113.20', '198.51.100.7'], ['/.well-known/acme-challenge/'], ['172.18.0.1']) . "\n" . $wp);
+    aucuneCommande('aucune sonde ni curl', '/horizon-http-auth-|curl /');
 });

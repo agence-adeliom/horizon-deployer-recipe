@@ -56,7 +56,7 @@ use Symfony\Component\Console\Output\OutputInterface;
 // donc la redéclaration est fatale avant même qu'un `if (defined(...)) return;`
 // n'ait pu s'exécuter. La constante ci-dessous sert donc de marqueur de version,
 // utile pour tester la présence du recipe depuis un deploy.php.
-define('HORIZON_TRANSFER_RECIPE', '1.10.0');
+define('HORIZON_TRANSFER_RECIPE', '1.11.0');
 
 /*
 |--------------------------------------------------------------------------
@@ -196,12 +196,23 @@ set('http_auth_htaccess', 'web/.htaccess');
 // .htpasswd sur le serveur, hors de la racine publique.
 set('http_auth_htpasswd', '{{deploy_path}}/shared/.htpasswd');
 
+// Chemin du même .htpasswd tel que le serveur web le voit, écrit dans AuthUserFile. Diffère de
+// http_auth_htpasswd quand Apache tourne dans un conteneur (deploy_path monté sous /app, par
+// exemple : '/app/shared/.htpasswd'). Le fichier reste écrit à l'emplacement http_auth_htpasswd.
+set('http_auth_htpasswd_web', '{{http_auth_htpasswd}}');
+
 // Préfixes d'URL servis sans authentification (renouvellement Let's Encrypt, webhooks…).
 set('http_auth_except_paths', ['/.well-known/acme-challenge/']);
 
 // IP servies sans authentification, en plus de 127.0.0.1, ::1 et de l'IP détectée pour le
 // serveur (requêtes du site vers lui-même).
 set('http_auth_allow_ips', []);
+
+// Adresses (ou réseaux) du reverse proxy placé devant Apache (Traefik, Nginx…), telles
+// qu'Apache les voit dans REMOTE_ADDR. Derrière un proxy, Apache voit tous les visiteurs avec
+// l'adresse du proxy : les IP autorisées (serveur, http_auth_allow_ips) sont alors comparées au
+// dernier élément de X-Forwarded-For, celui qu'ajoute le proxy, et jamais à REMOTE_ADDR.
+set('http_auth_proxy_ips', []);
 
 // Options PHP passées au wp-cli.phar installé par le recipe. Par défaut, masque les
 // notices de dépréciation : sous PHP 8+, une bibliothèque ancienne du projet en émet à
@@ -4071,18 +4082,29 @@ task('roles:status', static function (): void {
  * ou non d'un masque (`/24`, `/255.0.0.0`). Contrôle volontairement simple : chiffres
  * hexadécimaux, « : » et « . », au moins un chiffre décimal.
  *
- * @param string   $htpasswdPath chemin absolu du .htpasswd sur le serveur
+ * Derrière un reverse proxy ($proxyIps non vide), Apache voit tous les visiteurs avec
+ * l'adresse du proxy : une ligne `Require ip` qui la contiendrait ouvrirait le site à tout le
+ * monde. Les IP de $ips n'y figurent donc plus. Chacune donne une ligne `Require expr` qui
+ * exige une requête venue du proxy (`-R`) dont le dernier élément de X-Forwarded-For, celui
+ * qu'ajoute le proxy, est cette IP : un X-Forwarded-For forgé par le client reste en tête de la
+ * liste et ne passe pas. Seules des adresses complètes sont alors admises dans $ips (aucune
+ * expression régulière ne couvre proprement un masque). 127.0.0.1 et ::1 restent en
+ * `Require ip` : les requêtes du serveur web vers lui-même ne traversent pas le proxy.
+ *
+ * @param string   $htpasswdPath chemin absolu du .htpasswd tel que le serveur web le voit
  * @param string[] $ips
  * @param string[] $exceptPaths
+ * @param string[] $proxyIps adresses ou réseaux du reverse proxy (REMOTE_ADDR vu par Apache)
  * @throws \InvalidArgumentException saut de ligne dans une valeur ; « " » dans le chemin ;
  *         « \ » dans $realm (les anciens analyseurs d'Apache ne comprennent que \" entre
  *         guillemets) ; « # » dans un préfixe (délimiteur de l'expression ap_expr, qu'on ne
  *         peut pas échapper de façon fiable, et absent de REQUEST_URI de toute façon) ;
- *         IP qui n'a pas la forme d'une adresse ou d'un réseau
+ *         IP qui n'a pas la forme d'une adresse ou d'un réseau ; derrière un proxy, IP de
+ *         $ips qui n'est pas une adresse complète
  */
-function httpAuthBlock(string $htpasswdPath, string $realm, array $ips, array $exceptPaths): string
+function httpAuthBlock(string $htpasswdPath, string $realm, array $ips, array $exceptPaths, array $proxyIps = []): string
 {
-    $values = array_merge([$htpasswdPath, $realm], $ips, $exceptPaths);
+    $values = array_merge([$htpasswdPath, $realm], $ips, $exceptPaths, $proxyIps);
 
     foreach ($values as $value) {
         if (strpbrk((string) $value, "\r\n") !== false) {
@@ -4104,14 +4126,42 @@ function httpAuthBlock(string $htpasswdPath, string $realm, array $ips, array $e
         }
     }
 
-    foreach ($ips as $ip) {
+    foreach (array_merge($ips, $proxyIps) as $ip) {
         $trimmed = trim((string) $ip);
 
         if (preg_match('#^[0-9A-Fa-f:.]+(/[0-9.]+)?$#', $trimmed) !== 1 || preg_match('/[0-9]/', $trimmed) !== 1) {
             throw new \InvalidArgumentException(sprintf(
-                'IP invalide pour le bloc .htaccess (http_auth_allow_ips ou IP du serveur) : %s. Une seule adresse par élément de la liste : IPv4, IPv6 ou adresse partielle (10.1), avec un masque éventuel (/24).',
+                'IP invalide pour le bloc .htaccess (http_auth_allow_ips, http_auth_proxy_ips ou IP du serveur) : %s. Une seule adresse par élément de la liste : IPv4, IPv6 ou adresse partielle (10.1), avec un masque éventuel (/24).',
                 json_encode((string) $ip, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES)
             ));
+        }
+    }
+
+    $proxies = [];
+
+    foreach ($proxyIps as $proxy) {
+        $proxy = trim((string) $proxy);
+
+        // Apache refuse un masque nul dans `-R` (« parsing of subnet/netmask failed ») : 500.
+        if (preg_match('#/0*$#', $proxy) === 1) {
+            throw new \InvalidArgumentException("Masque nul refusé dans http_auth_proxy_ips (Apache le rejette) : $proxy");
+        }
+
+        if (!in_array($proxy, $proxies, true)) {
+            $proxies[] = $proxy;
+        }
+    }
+
+    if ($proxies !== []) {
+        foreach ($ips as $ip) {
+            $trimmed = trim((string) $ip);
+
+            if (!in_array($trimmed, ['127.0.0.1', '::1'], true) && filter_var($trimmed, FILTER_VALIDATE_IP) === false) {
+                throw new \InvalidArgumentException(sprintf(
+                    'Derrière un reverse proxy (http_auth_proxy_ips), seule une adresse complète est admise parmi les IP autorisées (http_auth_allow_ips ou IP du serveur) : %s.',
+                    json_encode((string) $ip, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES)
+                ));
+            }
         }
     }
 
@@ -4132,8 +4182,18 @@ function httpAuthBlock(string $htpasswdPath, string $realm, array $ips, array $e
         'AuthName "' . str_replace('"', '\\"', $realm) . '"',
         'AuthUserFile "' . $htpasswdPath . '"',
         '<RequireAny>',
-        '    Require ip ' . implode(' ', $allowed),
+        '    Require ip ' . implode(' ', $proxies === [] ? $allowed : ['127.0.0.1', '::1']),
     ];
+
+    if ($proxies !== []) {
+        $fromProxy = '(' . implode(' || ', array_map(static function (string $proxy): string {
+            return "-R '$proxy'";
+        }, $proxies)) . ')';
+
+        foreach (array_slice($allowed, 2) as $ip) {
+            $lines[] = '    Require expr "' . $fromProxy . ' && %{HTTP:X-Forwarded-For} =~ m#(^|,)[ ]*' . preg_quote($ip, '#') . '$#"';
+        }
+    }
 
     foreach ($exceptPaths as $path) {
         $lines[] = '    Require expr %{REQUEST_URI} =~ m#^' . preg_quote((string) $path, '#') . '#';
@@ -4219,8 +4279,9 @@ function httpAuthInsertBlock(string $htaccess, string $block): string
 }
 
 /**
- * IP de la ligne `Require ip` du bloc d'authentification HTTP, hors 127.0.0.1 et ::1, que
- * httpAuthBlock() ajoute d'office. Sans bloc : []. Fonction pure.
+ * IP autorisées du bloc d'authentification HTTP, hors 127.0.0.1 et ::1, que httpAuthBlock()
+ * ajoute d'office : celles de la ligne `Require ip`, puis, derrière un proxy, celles des lignes
+ * `Require expr` sur X-Forwarded-For (dans l'ordre du bloc). Sans bloc : []. Fonction pure.
  *
  * @return string[]
  * @throws \UnexpectedValueException bloc mal formé
@@ -4229,11 +4290,23 @@ function httpAuthBlockIps(string $htaccess): array
 {
     $parts = httpAuthSplitBlock($htaccess);
 
-    if ($parts === null || preg_match('/^[ \t]*Require[ \t]+ip[ \t]+(.+)$/m', $parts[1], $m) !== 1) {
+    if ($parts === null) {
         return [];
     }
 
-    return array_values(array_diff(preg_split('/\s+/', trim($m[1]), -1, PREG_SPLIT_NO_EMPTY), ['127.0.0.1', '::1']));
+    $ips = [];
+
+    if (preg_match('/^[ \t]*Require[ \t]+ip[ \t]+(.+)$/m', $parts[1], $m) === 1) {
+        $ips = preg_split('/\s+/', trim($m[1]), -1, PREG_SPLIT_NO_EMPTY);
+    }
+
+    if (preg_match_all('/^[ \t]*Require[ \t]+expr[ \t]+"\([^"]*\) && %\{HTTP:X-Forwarded-For\} =~ m#\(\^\|,\)\[ \]\*([0-9A-Fa-f:.\\\\]+)\$#"[ \t]*$/m', $parts[1], $all) > 0) {
+        foreach ($all[1] as $escaped) {
+            $ips[] = str_replace('\\', '', $escaped);
+        }
+    }
+
+    return array_values(array_unique(array_diff($ips, ['127.0.0.1', '::1'])));
 }
 
 /**
@@ -4514,15 +4587,23 @@ function httpAuthHttpStatus(?Host $env, string $url, ?string $user = null, ?stri
  *  - 500 : `error` (directives refusées : Apache 2.2, module manquant) ;
  *  - aucune réponse ou autre code : `unreachable`.
  *
+ * L'index.php affiche REMOTE_ADDR, puis, sur une seconde ligne, le dernier élément de
+ * X-Forwarded-For (celui qu'ajoute un reverse proxy). Sans proxy déclaré ($proxyIps vide), les
+ * IP du serveur sont les REMOTE_ADDR ; derrière un proxy, ce sont les X-Forwarded-For, seuls à
+ * distinguer le serveur des visiteurs. `remote` garde les REMOTE_ADDR vus pour le serveur, et
+ * `local` ce que le serveur voit du poste local (index.php interrogé depuis ce poste, null si
+ * illisible) : httpAuthProxyRefusal() s'en sert pour détecter un proxy non déclaré.
+ *
  * Le .htaccess de la sonde est un vrai bloc (httpAuthBlock()), avec RequireAny et une
  * exception en `Require expr` : une directive non prise en charge y produit le même 500 que
  * sur le site. Le dossier est supprimé dans tous les cas ; si la suppression échoue, un
  * avertissement le signale, sans masquer le résultat ni l'exception d'origine.
  *
- * @return array{status: string, code: ?int, ips: list<string>}
+ * @param string[] $proxyIps adresses du reverse proxy (http_auth_proxy_ips)
+ * @return array{status: string, code: ?int, ips: list<string>, remote: list<string>, local: ?array{remote: ?string, forwarded: ?string}}
  * @throws \InvalidArgumentException $webRoot qui n'est pas un chemin absolu résolu
  */
-function httpAuthProbe(Host $env, string $webRoot, string $url): array
+function httpAuthProbe(Host $env, string $webRoot, string $url, array $proxyIps = []): array
 {
     if (strpos($webRoot, '/') !== 0 || strpos($webRoot, '{{') !== false) {
         throw new \InvalidArgumentException("Racine publique de la sonde invalide (chemin absolu résolu attendu) : $webRoot");
@@ -4538,12 +4619,12 @@ function httpAuthProbe(Host $env, string $webRoot, string $url): array
 
     $probeUrl = rtrim($url, '/') . '/' . $name . '/';
     $htaccess = httpAuthBlock($dir . '/.htpasswd', 'Horizon', [], ['/.well-known/acme-challenge/']);
-    $result = ['status' => 'unreachable', 'code' => null, 'ips' => []];
+    $result = ['status' => 'unreachable', 'code' => null, 'ips' => [], 'remote' => [], 'local' => null];
 
     try {
         transferRun($env, 'mkdir ' . escapeshellarg($dir));
         httpAuthWriteFile($env, "$dir/.htpasswd", '', '644');
-        httpAuthWriteFile($env, "$dir/index.php", "<?php echo \$_SERVER['REMOTE_ADDR'];\n", '644');
+        httpAuthWriteFile($env, "$dir/index.php", httpAuthProbeIndex(), '644');
         httpAuthWriteFile($env, "$dir/.htaccess", $htaccess, '644');
 
         $code = httpAuthHttpStatus(null, $probeUrl);
@@ -4556,16 +4637,30 @@ function httpAuthProbe(Host $env, string $webRoot, string $url): array
 
             foreach (['-4', '-6'] as $family) {
                 try {
-                    $ip = trim(transferRun($env, "curl -fsS $family --max-time 20 " . escapeshellarg($probeUrl)));
+                    $seen = httpAuthProbeSeen(transferRun($env, "curl -fsS $family --max-time 20 " . escapeshellarg($probeUrl)));
                 } catch (\Throwable $e) {
                     // Famille absente ou IP inconnue : le bloc s'en passe, http_auth_allow_ips
                     // permet de la fournir.
                     continue;
                 }
 
-                if (filter_var($ip, FILTER_VALIDATE_IP) !== false && !in_array($ip, $result['ips'], true)) {
+                if ($seen['remote'] !== null && !in_array($seen['remote'], $result['remote'], true)) {
+                    $result['remote'][] = $seen['remote'];
+                }
+
+                $ip = $proxyIps === [] ? $seen['remote'] : $seen['forwarded'];
+
+                if ($ip !== null && !in_array($ip, $result['ips'], true)) {
                     $result['ips'][] = $ip;
                 }
+            }
+
+            // Ce que le serveur voit du poste local : un proxy non déclaré se trahit par le même
+            // REMOTE_ADDR pour ce poste et pour le serveur (httpAuthProxyRefusal()).
+            try {
+                $result['local'] = httpAuthProbeSeen(transferRun(null, 'curl -q -fsS --max-time 20 ' . escapeshellarg($probeUrl)));
+            } catch (\Throwable $e) {
+                $result['local'] = null;
             }
         }
     } finally {
@@ -4578,6 +4673,134 @@ function httpAuthProbe(Host $env, string $webRoot, string $url): array
     }
 
     return $result;
+}
+
+/** index.php de la sonde : REMOTE_ADDR, puis le dernier élément de X-Forwarded-For. */
+function httpAuthProbeIndex(): string
+{
+    return "<?php\n"
+        . "\$forwarded = array_map('trim', explode(',', (string) (\$_SERVER['HTTP_X_FORWARDED_FOR'] ?? '')));\n"
+        . "echo \$_SERVER['REMOTE_ADDR'], \"\\n\", end(\$forwarded);\n";
+}
+
+/**
+ * Réponse de l'index.php de la sonde : REMOTE_ADDR (1re ligne) et dernier élément de
+ * X-Forwarded-For (2e ligne). Une valeur absente ou qui n'est pas une IP vaut null. Fonction pure.
+ *
+ * @return array{remote: ?string, forwarded: ?string}
+ */
+function httpAuthProbeSeen(string $output): array
+{
+    $lines = array_map('trim', explode("\n", str_replace("\r", '', trim($output, "\r\n")) . "\n"));
+    $valid = static function (string $value): ?string {
+        return filter_var($value, FILTER_VALIDATE_IP) !== false ? $value : null;
+    };
+
+    return ['remote' => $valid($lines[0] ?? ''), 'forwarded' => $valid($lines[1] ?? '')];
+}
+
+/**
+ * Refus d'installer le bloc quand un reverse proxy masquerait les vraies adresses. Le bloc
+ * autorise sans identifiants les IP vues pour le serveur : si le serveur voit le poste local
+ * avec la même adresse que ses propres requêtes, ces IP sont celles d'un proxy, et le bloc
+ * ouvrirait le site à tout le monde. Avec un proxy déclaré, le poste local doit arriver par
+ * lui, avec un X-Forwarded-For distinct de celui du serveur. Sans vue du poste local
+ * ($probe['local'] null), pas de refus : la vérification finale reste le dernier rempart.
+ * Rend le message de refus, ou null. Fonction pure.
+ *
+ * @param array{ips: list<string>, remote: list<string>, local: ?array{remote: ?string, forwarded: ?string}} $probe
+ * @param string[] $proxyIps
+ */
+function httpAuthProxyRefusal(array $probe, array $proxyIps): ?string
+{
+    $local = $probe['local'] ?? null;
+
+    if (!is_array($local) || ($local['remote'] ?? null) === null) {
+        return null;
+    }
+
+    if ($proxyIps === []) {
+        if (in_array($local['remote'], $probe['remote'] ?? [], true)) {
+            return sprintf(
+                'Le serveur voit ce poste et ses propres requêtes avec la même adresse (%s) : un reverse proxy (Traefik, Nginx…) masque les vraies IP, et le bloc ouvrirait le site à tout le monde. Déclarer cette adresse dans http_auth_proxy_ips, puis relancer la tâche. Rien n\'a été écrit.',
+                $local['remote']
+            );
+        }
+
+        return null;
+    }
+
+    $fromProxy = false;
+
+    foreach ($proxyIps as $proxy) {
+        if (httpAuthIpMatches($local['remote'], trim((string) $proxy))) {
+            $fromProxy = true;
+        }
+    }
+
+    if (!$fromProxy) {
+        return sprintf(
+            'http_auth_proxy_ips (%s) ne correspond pas à l\'adresse que le serveur voit pour ce poste (%s) : les IP autorisées ne seraient jamais reconnues. Corriger http_auth_proxy_ips, puis relancer la tâche. Rien n\'a été écrit.',
+            implode(', ', array_map('strval', $proxyIps)),
+            $local['remote']
+        );
+    }
+
+    if (($local['forwarded'] ?? null) === null) {
+        return 'Le reverse proxy ne transmet pas X-Forwarded-For : les IP du serveur ne peuvent pas être distinguées de celles des visiteurs. Rien n\'a été écrit.';
+    }
+
+    if (in_array($local['forwarded'], $probe['ips'] ?? [], true)) {
+        return sprintf(
+            'Le serveur voit ce poste et ses propres requêtes avec le même X-Forwarded-For (%s) : le bloc ouvrirait le site à ce réseau. Lancer la tâche depuis un autre réseau. Rien n\'a été écrit.',
+            $local['forwarded']
+        );
+    }
+
+    return null;
+}
+
+/**
+ * $ip appartient-elle à $spec (adresse exacte, ou réseau « adresse/longueur ») ? IPv4 et IPv6.
+ * Une forme non reconnue (adresse partielle d'Apache, masque pointé) ne correspond pas.
+ * Fonction pure.
+ */
+function httpAuthIpMatches(string $ip, string $spec): bool
+{
+    if (strpos($spec, '/') === false) {
+        $ipBin = @inet_pton($ip);
+
+        return $ipBin !== false && $ipBin === @inet_pton($spec);
+    }
+
+    [$network, $length] = explode('/', $spec, 2);
+    $ipBin = @inet_pton($ip);
+    $netBin = @inet_pton($network);
+
+    if ($ipBin === false || $netBin === false || strlen($ipBin) !== strlen($netBin) || preg_match('/^[0-9]+$/', $length) !== 1) {
+        return false;
+    }
+
+    $bits = (int) $length;
+
+    if ($bits > strlen($ipBin) * 8) {
+        return false;
+    }
+
+    $bytes = intdiv($bits, 8);
+    $rest = $bits % 8;
+
+    if (substr($ipBin, 0, $bytes) !== substr($netBin, 0, $bytes)) {
+        return false;
+    }
+
+    if ($rest === 0) {
+        return true;
+    }
+
+    $mask = (0xFF << (8 - $rest)) & 0xFF;
+
+    return (ord($ipBin[$bytes]) & $mask) === (ord($netBin[$bytes]) & $mask);
 }
 
 /**
@@ -4836,6 +5059,10 @@ task('http-auth:setup', static function (): void {
     }
 
     $htpasswdPath = transferResolvePath($env, '{{http_auth_htpasswd}}');
+    // Chemin du .htpasswd vu par le serveur web (AuthUserFile) : différent quand Apache tourne
+    // dans un conteneur.
+    $htpasswdWebPath = transferResolvePath($env, '{{http_auth_htpasswd_web}}');
+    $proxyIps = (array) get('http_auth_proxy_ips');
     // Racine publique de la release, et non le chemin du .htaccess résolu : partagé, celui-ci
     // désigne shared/, hors du dossier servi.
     $servedHtaccess = transferResolvePath($env, '{{current_path}}/{{http_auth_htaccess}}');
@@ -4843,7 +5070,7 @@ task('http-auth:setup', static function (): void {
     // Valeurs de l'inventaire contrôlées avant toute question, -n compris : le bloc final,
     // avec les IP de la sonde, est recalculé plus bas.
     try {
-        httpAuthBlock($htpasswdPath, (string) get('http_auth_realm'), (array) get('http_auth_allow_ips'), (array) get('http_auth_except_paths'));
+        httpAuthBlock($htpasswdWebPath, (string) get('http_auth_realm'), (array) get('http_auth_allow_ips'), (array) get('http_auth_except_paths'), $proxyIps);
     } catch (\InvalidArgumentException $e) {
         throw error($e->getMessage() . ' Rien n\'a été écrit.');
     }
@@ -4933,7 +5160,7 @@ task('http-auth:setup', static function (): void {
     }
 
     // 7. Sonde Apache.
-    $probe = httpAuthProbe($env, dirname($servedHtaccess), $url);
+    $probe = httpAuthProbe($env, dirname($servedHtaccess), $url, $proxyIps);
 
     if ($probe['status'] === 'ignored') {
         throw error("Le serveur de « $label » ignore les .htaccess d'authentification (Nginx, ou AllowOverride sans AuthConfig) : authentification HTTP non prise en charge. Rien n'a été écrit.");
@@ -4954,6 +5181,13 @@ task('http-auth:setup', static function (): void {
             $probe['code'] ?? 'aucun',
             $redirected ? " Le site redirige : vérifier que WP_HOME de shared/.env donne l'URL finale du site (https, www)." : ''
         ));
+    }
+
+    // Reverse proxy non déclaré (ou mal déclaré) : le bloc ouvrirait le site à tout le monde.
+    $proxyRefusal = httpAuthProxyRefusal($probe, $proxyIps);
+
+    if ($proxyRefusal !== null) {
+        throw error($proxyRefusal);
     }
 
     if ($probe['ips'] === []) {
@@ -4989,7 +5223,7 @@ task('http-auth:setup', static function (): void {
     // Bloc et nouveau .htaccess calculés avant toute écriture : une valeur refusée ou un bloc
     // mal formé arrête la tâche sans rien avoir modifié.
     $ips = array_merge($probe['ips'], (array) get('http_auth_allow_ips'));
-    $block = httpAuthBlock($htpasswdPath, (string) get('http_auth_realm'), $ips, (array) get('http_auth_except_paths'));
+    $block = httpAuthBlock($htpasswdWebPath, (string) get('http_auth_realm'), $ips, (array) get('http_auth_except_paths'), $proxyIps);
     $htaccessPath = httpAuthHtaccessPath($env, '{{current_path}}');
     $original = httpAuthReadFile($env, $htaccessPath);
     $htaccess = httpAuthInsertBlock($original ?? '', $block);
@@ -5141,11 +5375,14 @@ task('http-auth:update', static function (): void {
     }
 
     // Le bloc doit désigner ce .htpasswd : réécrire un autre fichier que celui lu par Apache
-    // (http_auth_htpasswd modifié depuis l'installation) ne changerait rien.
+    // (http_auth_htpasswd modifié depuis l'installation) ne changerait rien. Le bloc porte le
+    // chemin vu par le serveur web (http_auth_htpasswd_web, égal à http_auth_htpasswd hors
+    // conteneur).
+    $htpasswdWebPath = transferResolvePath($env, '{{http_auth_htpasswd_web}}');
     $blockHtpasswd = preg_match('/^\s*AuthUserFile\s+"?([^"\r\n]*?)"?\s*$/mi', $parts[1], $m) === 1 ? $m[1] : null;
 
-    if ($blockHtpasswd !== $htpasswdPath) {
-        throw error(sprintf('Le bloc de %s désigne %s, mais http_auth_htpasswd vaut %s : relancer dep http-auth:setup %s pour aligner le bloc. Rien n\'a été écrit.', $htaccessPath, $blockHtpasswd ?? 'aucun .htpasswd', $htpasswdPath, $label));
+    if ($blockHtpasswd !== $htpasswdWebPath) {
+        throw error(sprintf('Le bloc de %s désigne %s, mais http_auth_htpasswd_web vaut %s : relancer dep http-auth:setup %s pour aligner le bloc. Rien n\'a été écrit.', $htaccessPath, $blockHtpasswd ?? 'aucun .htpasswd', $htpasswdWebPath, $label));
     }
 
     // Copie laissée par une exécution interrompue : la seule trace des identifiants
@@ -5367,10 +5604,11 @@ task('deploy:http-auth', static function (): void {
     // sur tout le site : le déploiement s'arrête avant la bascule.
     try {
         $block = httpAuthBlock(
-            $htpasswdPath,
+            transferResolvePath($env, '{{http_auth_htpasswd_web}}'),
             (string) get('http_auth_realm'),
             array_merge($ips, (array) get('http_auth_allow_ips')),
-            (array) get('http_auth_except_paths')
+            (array) get('http_auth_except_paths'),
+            (array) get('http_auth_proxy_ips')
         );
     } catch (\InvalidArgumentException $e) {
         throw error($e->getMessage() . ' Déploiement interrompu avant la bascule : la release en ligne reste en place.');
