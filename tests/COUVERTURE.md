@@ -146,7 +146,7 @@ Deux suites complémentaires :
 | `http-auth:update` | `http-auth` (fichiers réels en local, curl simulés) | Idem, nouveaux identifiants vérifiés par un vrai Apache | Non couvert (pas encore de scénario `90-http-auth`) |
 | `http-auth:remove` | `http-auth` (fichiers réels en local) | Site réellement déprotégé | Non couvert (pas encore de scénario `90-http-auth`) |
 | `deploy:http-auth` | `http-auth` (fichiers réels en local ; avertissement de double authentification lu dans la release déployée, détection en échec) | Avant `deploy:symlink` d'un vrai déploiement, `.htaccess` versionné ou partagé | Non couvert (pas encore de scénario `90-http-auth`) |
-| `http_auth`, `http_auth_user`, `http_auth_realm`, `http_auth_htaccess`, `http_auth_htpasswd`, `http_auth_except_paths`, `http_auth_allow_ips` | `http-auth` (défauts, surcharges par hôte) | | Non couvert (pas encore de scénario `90-http-auth`) |
+| `http_auth`, `http_auth_user`, `http_auth_realm`, `http_auth_htaccess`, `http_auth_htpasswd`, `http_auth_bcrypt_cost`, `http_auth_except_paths`, `http_auth_allow_ips` | `http-auth` (défauts, surcharges par hôte) | | Non couvert (pas encore de scénario `90-http-auth`) |
 | Points d'accroche et `fail()` | `declarations` | Ordre d'exécution réel dans `dep deploy` | `60-roles` (ordre réel dans `dep deploy`), `30` (`fail()`) |
 | Options, défauts, marqueur de version | `declarations` | | Indirect (`--strategy`, `--checksum`, `--fix-collations`, `--favicon-only`, `--from`, `--to`) |
 | `bin/wp_local`, `bin/wp` | `wp-cli` | Téléchargement réel du phar | Tous (WP-CLI dans le PATH ; pas de téléchargement du phar) |

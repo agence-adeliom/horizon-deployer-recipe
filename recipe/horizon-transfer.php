@@ -56,7 +56,7 @@ use Symfony\Component\Console\Output\OutputInterface;
 // donc la redéclaration est fatale avant même qu'un `if (defined(...)) return;`
 // n'ait pu s'exécuter. La constante ci-dessous sert donc de marqueur de version,
 // utile pour tester la présence du recipe depuis un deploy.php.
-define('HORIZON_TRANSFER_RECIPE', '1.11.0');
+define('HORIZON_TRANSFER_RECIPE', '1.11.1');
 
 /*
 |--------------------------------------------------------------------------
@@ -195,6 +195,12 @@ set('http_auth_htaccess', 'web/.htaccess');
 
 // .htpasswd sur le serveur, hors de la racine publique.
 set('http_auth_htpasswd', '{{deploy_path}}/shared/.htpasswd');
+
+// Coût bcrypt du hash écrit dans le .htpasswd (4 à 31). Apache vérifie ce hash à CHAQUE
+// requête protégée, fichiers statiques compris : au coût 12 par défaut de PHP 8.4, environ
+// 170 ms par fichier, assez pour saturer une page qui charge une centaine d'assets. Le coût 5
+// (environ 1,5 ms) reste sûr pour un mot de passe aléatoire de 24 caractères.
+set('http_auth_bcrypt_cost', 5);
 
 // Chemin du même .htpasswd tel que le serveur web le voit, écrit dans AuthUserFile. Diffère de
 // http_auth_htpasswd quand Apache tourne dans un conteneur (deploy_path monté sous /app, par
@@ -4377,15 +4383,21 @@ function httpAuthValidUser(string $user): void
 
 /**
  * Ligne du .htpasswd, hash bcrypt calculé en local : seul le hash part vers le serveur, le
- * mot de passe en clair n'apparaît dans aucune commande.
+ * mot de passe en clair n'apparaît dans aucune commande. Le coût est volontairement bas
+ * (voir http_auth_bcrypt_cost) : Apache le paie à chaque requête protégée.
  *
- * @throws \InvalidArgumentException identifiant vide ou contenant « : » ou un saut de ligne
+ * @throws \InvalidArgumentException identifiant vide ou contenant « : » ou un saut de ligne,
+ *                                   coût hors de 4 à 31
  */
-function httpAuthHtpasswdLine(string $user, string $password): string
+function httpAuthHtpasswdLine(string $user, string $password, int $cost = 5): string
 {
     httpAuthValidUser($user);
 
-    return $user . ':' . password_hash($password, PASSWORD_BCRYPT) . "\n";
+    if ($cost < 4 || $cost > 31) {
+        throw new \InvalidArgumentException("Coût bcrypt invalide : $cost (http_auth_bcrypt_cost doit être compris entre 4 et 31).");
+    }
+
+    return $user . ':' . password_hash($password, PASSWORD_BCRYPT, ['cost' => $cost]) . "\n";
 }
 
 /**
@@ -5217,7 +5229,7 @@ task('http-auth:setup', static function (): void {
         $asked = httpAuthAskPassword(httpAuthPasswordAsker());
         $password = $asked['password'];
         $generated = $asked['generated'];
-        $htpasswdLine = httpAuthHtpasswdLine($user, $password);
+        $htpasswdLine = httpAuthHtpasswdLine($user, $password, (int) get('http_auth_bcrypt_cost'));
     }
 
     // Bloc et nouveau .htaccess calculés avant toute écriture : une valeur refusée ou un bloc
@@ -5436,7 +5448,7 @@ task('http-auth:update', static function (): void {
     // 5. Mot de passe, comme pour http-auth:setup.
     $asked = httpAuthAskPassword(httpAuthPasswordAsker());
     $password = $asked['password'];
-    $line = httpAuthHtpasswdLine($user, $password);
+    $line = httpAuthHtpasswdLine($user, $password, (int) get('http_auth_bcrypt_cost'));
 
     // 6. Confirmation, défaut « non » (voir transferConfirm()).
     if (!transferConfirm("Remplacer les identifiants HTTP de « $label » ?", false)) {

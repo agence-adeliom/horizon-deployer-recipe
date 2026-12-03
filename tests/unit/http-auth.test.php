@@ -183,9 +183,19 @@ cas('httpAuthHtpasswdLine et httpAuthHtpasswdUser', static function (): void {
 
     verifie('identifiant en tête', substr($ligne, 0, 8), 'adeliom:');
     verifie('saut de ligne final', substr($ligne, -1), "\n");
-    vrai('bcrypt', strpos($ligne, 'adeliom:$2y$') === 0);
+    vrai('bcrypt de coût 5 par défaut', strpos($ligne, 'adeliom:$2y$05$') === 0);
     vrai('hash vérifiable', password_verify($clair, substr(trim($ligne), 8)));
     absent('clair absent', $ligne, $clair);
+
+    $ligne = httpAuthHtpasswdLine('adeliom', $clair, 10);
+    vrai('coût choisi', strpos($ligne, 'adeliom:$2y$10$') === 0);
+    vrai('hash vérifiable au coût choisi', password_verify($clair, substr(trim($ligne), 8)));
+
+    foreach ([3, 32] as $cout) {
+        leve("coût $cout refusé", static function () use ($cout): void {
+            httpAuthHtpasswdLine('adeliom', 'x', $cout);
+        }, \InvalidArgumentException::class);
+    }
 
     foreach (['' => 'vide', 'a:b' => 'avec :', "a\nb" => 'avec saut de ligne', "a\rb" => 'avec retour chariot'] as $user => $libelle) {
         leve("identifiant $libelle", static function () use ($user): void {
