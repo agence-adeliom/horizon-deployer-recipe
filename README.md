@@ -455,6 +455,16 @@ masquée, qui ne font donc pas partie du mot de passe. Le hash bcrypt est calcul
 poste local, et seul ce hash part vers le serveur. Le mot de passe en clair n'apparaît dans
 aucune commande, même en `-vvv`.
 
+**Coût du hash.** Apache vérifie le hash du `.htpasswd` à chaque requête protégée,
+fichiers statiques compris. Au coût 12, défaut de PHP 8.4, cette vérification prend
+environ 170 ms de calcul par requête. Une page qui charge une centaine d'assets, comme le
+back-office WordPress, garde alors des dizaines de connexions ouvertes en même temps. Un
+hébergeur qui limite les connexions simultanées par IP (30 chez Infomaniak) répond alors
+503. Le recipe hache donc au coût 5, soit environ 1,5 ms par vérification. Ce coût reste
+sûr pour un mot de passe aléatoire de 24 caractères, mais pas pour un mot de passe court
+saisi à la main. `http_auth_bcrypt_cost` règle ce coût. Un `.htpasswd` écrit avant ce
+réglage garde son coût d'origine : `dep http-auth:update <hôte>` le réécrit.
+
 **`.htpasswd` déjà présent.** `setup` le conserve sans poser de question et indique
 l'identifiant qu'il contient. Un identifiant différent de `http_auth_user` donne un
 avertissement. Faute de connaître le mot de passe, la vérification avec identifiants est
@@ -989,6 +999,7 @@ Surchargeable depuis `deploy.php` ou l'inventaire, **après** le `require_once`.
 | `http_auth_realm` | `Accès restreint` | Texte affiché par le navigateur dans la fenêtre d'identification (`AuthName`). Sans `\` ni saut de ligne |
 | `http_auth_htaccess` | `web/.htaccess` | `.htaccess` qui reçoit le bloc, relatif à la release. Pour un WordPress classique : `.htaccess` |
 | `http_auth_htpasswd` | `{{deploy_path}}/shared/.htpasswd` | `.htpasswd` sur le serveur, hors de la racine publique |
+| `http_auth_bcrypt_cost` | `5` | Coût bcrypt du hash écrit dans le `.htpasswd` par `http-auth:setup` et `http-auth:update`, de 4 à 31. Apache le vérifie à chaque requête protégée (voir « Coût du hash ») |
 | `http_auth_htpasswd_web` | `{{http_auth_htpasswd}}` | Chemin du même `.htpasswd` tel qu'Apache le voit, écrit dans `AuthUserFile`. Diffère quand Apache tourne dans un conteneur (`/app/shared/.htpasswd`) |
 | `http_auth_except_paths` | `['/.well-known/acme-challenge/']` | Préfixes d'URL servis sans authentification (renouvellement Let's Encrypt, webhooks). Sans `#` ni saut de ligne |
 | `http_auth_allow_ips` | `[]` | IP servies sans authentification, en plus de `127.0.0.1`, `::1` et des IP détectées pour le serveur. Une adresse ou un réseau par élément (`203.0.113.10`, `10.1`, `198.51.100.0/24`). Derrière un proxy, adresses complètes seulement |
