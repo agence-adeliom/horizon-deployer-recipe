@@ -971,8 +971,10 @@ demander confirmation :
 
 ```
 📦 Mode minimal. Plafond : 1M par fichier
+   Exclus : /gravity_forms/ /ShortpixelBackups/ /backup/ … *.7z *.tar.gz
 🔍 Simulation (aucune écriture)...
-   → 1 284 fichier(s) à transférer, 0 à supprimer à la destination.
+   → 1284 fichier(s) à transférer, 0 à supprimer à la destination.
+   → 432758374 octet(s) à transférer.
    Volume à télécharger : 412,7 Mo
 Écrire 1284 fichier(s) (412,7 Mo) dans ./web/app/uploads ? [y/N]
 ```

@@ -2710,7 +2710,6 @@ function transferPullMinimal(Host $from, string $remoteUploads, string $uploads)
     // Slash final : on synchronise le CONTENU du dossier, pas le dossier lui-même.
     $source = rtrim($remoteUploads, '/') . '/';
     $localUploads = rtrim(transferProjectRoot() . '/' . $uploads, '/');
-    runLocally('mkdir -p ' . escapeshellarg($localUploads));
 
     info('🔍 Simulation (aucune écriture)...');
     $preview = transferRsyncPreview($from, $source, null, $localUploads . '/', array_merge($options, ['--stats']));
@@ -2740,6 +2739,9 @@ function transferPullMinimal(Host $from, string $remoteUploads, string $uploads)
         return;
     }
 
+    // Créé après la confirmation seulement : en -n ou après un « non », rien n'est
+    // écrit. La simulation n'en a pas besoin, rsync accepte une destination absente.
+    runLocally('mkdir -p ' . escapeshellarg($localUploads));
     transferRsync($from, $source, null, $localUploads . '/', $options);
     info(sprintf(
         '✅ Uploads essentiels récupérés : <comment>%d</comment> fichier(s) dans <comment>./%s</comment>',

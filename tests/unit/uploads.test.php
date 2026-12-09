@@ -180,7 +180,8 @@ function uploadsSimulation(int $fichiers): void
 function uploadsRsyncs(): array
 {
     return array_values(array_filter(Shell::commandes(), static function (string $commande): bool {
-        return strpos($commande, 'rsync ') !== false && strpos($commande, '--dry-run') === false;
+        // Copies seules : ni la simulation, ni la sonde « rsync --help » mise en cache par hôte.
+        return preg_match('/^set -o pipefail\nrsync /', $commande) === 1;
     }));
 }
 
@@ -256,6 +257,7 @@ cas('transferPullMinimal -n : simulation seule', static function (): void {
     contient('rien d\'écrit', sortie(), 'Rien n\'a été écrit.');
     verifie('aucun rsync réel', uploadsRsyncs(), array());
     uneCommande('simulation lancée', '/--dry-run/');
+    aucuneCommande('aucun dossier créé en local', '/^mkdir/');
 });
 
 cas('transferPullFavicon : sans question quand $confirm vaut false', static function (): void {
