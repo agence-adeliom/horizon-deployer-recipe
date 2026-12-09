@@ -84,7 +84,8 @@ Deux suites complémentaires :
 | `transferPullFavicon` | `uploads` | rsync réel depuis le serveur | `20-uploads-pull` (base locale, repli distant, fichier absent, refus) |
 | `transferMinimalRsyncOptions` | `uploads` | | Non couvert |
 | `transferPullMinimal` | `uploads` (rsync 3 réel en local : exclusions, plafond, volume annoncé) | rsync réel depuis le serveur, au travers de SSH | Non couvert |
-| `transferHumanBytes` | `rsync` | | Indirect |
+| `transferHumanBytes` | `rsync` | | Non couvert |
+| `transferProgressTtyOpen`, `transferProgressTtyClose` | `rsync` (terminal simulé par un fichier, terminal absent) | Vrai terminal sous `ddev` | Non couvert (pas de terminal) |
 | `transferUploadsPath` | `uploads` (liens réels en local) | `readlink -f` absent (repli `pwd -P`) | `20`, `40` (liens `current` et `shared` réels ; pas le repli `pwd -P`) |
 | `transferFile` | `rsync` | Deux serveurs distincts | `30-db-push` (même serveur, serveurs distincts) |
 | `transferDbSchemaVersions` | `wp-cli` | `wp eval` réel | `50-deploy` |

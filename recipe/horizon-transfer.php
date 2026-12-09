@@ -82,6 +82,12 @@ set('transfer_backup_dir', '{{deploy_path}}/.dep/backups');
 // set('uploads_path', 'wp-content/uploads');
 set('uploads_path', 'web/app/uploads');
 
+// Terminal où s'affichent les compteurs sur une seule ligne (simulations et transferts
+// rsync lancés depuis cette machine). Deployer relaie la sortie des tâches ligne par
+// ligne et ne sait pas réécrire une ligne en place : le compteur écrit donc directement
+// sur le terminal. Sans terminal (CI, ssh sans -t), ou à '', retour aux lignes.
+set('transfer_progress_tty', '/dev/tty');
+
 // uploads:pull --minimal : l'essentiel des uploads, sans ce qui pèse et ne sert pas en
 // local. Le plafond (format de rsync --max-size : 500K, 1M, 1.5M ; vide = aucun) vaut
 // fichier par fichier : un original trop lourd est écarté, ses miniatures restent.
@@ -774,6 +780,32 @@ function transferRsyncCommand(?Host $from, string $fromPath, ?Host $to, string $
 }
 
 /**
+ * Fragment shell qui ouvre le terminal de {{transfer_progress_tty}} sur le
+ * descripteur 3 et pose dep_tty=1, ou laisse dep_tty vide (réglage vide, pas de
+ * terminal : CI, ssh sans -t, script exécuté sur un serveur).
+ *
+ * L'échec d'ouverture est testé dans un `if`, pour ne pas déclencher `set -e`.
+ * Le chemin est lu ici, en local : seul un script lancé sur cette machine voit le
+ * terminal de qui lance `dep`. Sur un serveur, /dev/tty ne s'ouvre pas.
+ */
+function transferProgressTtyOpen(): string
+{
+    $tty = trim((string) get('transfer_progress_tty'));
+
+    if ($tty === '') {
+        return 'dep_tty=';
+    }
+
+    return sprintf('dep_tty=; if { exec 3>%s; } 2>/dev/null; then dep_tty=1; fi', escapeshellarg($tty));
+}
+
+/** Fragment shell qui efface la ligne du compteur et referme le terminal. */
+function transferProgressTtyClose(): string
+{
+    return 'if [ -n "$dep_tty" ]; then printf \'\r\033[K\' >&3; exec 3>&-; fi';
+}
+
+/**
  * Simule un rsync et compte ce qu'il ferait réellement, sans rien écrire.
  *
  * Sert à répondre AVANT d'agir à la question « pourquoi rien n'a été copié ? » :
@@ -820,30 +852,26 @@ function transferRsyncPreview(
     $step = $totalFiles > 0 ? max(1, (int) floor($totalFiles / 10)) : 500;
     $suffix = $totalFiles > 0 ? sprintf(' sur ~%d', $totalFiles) : '';
 
-    // Deployer relaie la sortie ligne par ligne : une ligne ne se réécrit pas en place.
-    // Sans progression affichée, le compteur va donc directement au terminal, sur une
-    // ligne qui se met à jour puis s'efface. Sans terminal (CI, ssh sans -t), il ne
-    // s'affiche pas, et l'échec d'ouverture est testé dans un `if` pour ne pas
-    // déclencher `set -e`. Les deux premières colonnes restent au spinner de Deployer.
-    $progress = $showProgress
+    // Avec un terminal, un compteur sur une ligne (voir transferProgressTtyOpen()).
+    // Sans terminal, les paliers en lignes si $showProgress, rien sinon.
+    $lines = $showProgress
         ? <<<'SH'
-                if [ "$dep_n" -ge "$dep_next" ]; then
+                elif [ "$dep_n" -ge "$dep_next" ]; then
                     dep_next=$((dep_n + :STEP:))
                     printf '   … %d fichiers analysés:SUFFIX:\n' "$dep_n"
-                fi
         SH
-        : <<<'SH'
-                if [ -n "$dep_tty" ] && [ $((dep_n % 50)) -eq 0 ]; then
-                    printf '\r      … %d fichiers analysés' "$dep_n" >&3
+        : '';
+    $progress = <<<'SH'
+                if [ -n "$dep_tty" ]; then
+                    if [ $((dep_n % 50)) -eq 0 ]; then
+                        printf '\r      … %d fichiers analysés:SUFFIX:' "$dep_n" >&3
+                    fi
+        :LINES:
                 fi
         SH;
-    $ttyOpen = $showProgress ? '' : <<<'SH'
-            dep_tty=
-            if { exec 3>/dev/tty; } 2>/dev/null; then dep_tty=1; fi
-        SH;
-    $ttyClose = $showProgress ? '' : <<<'SH'
-            if [ -n "$dep_tty" ]; then printf '\r\033[K' >&3; exec 3>&-; fi
-        SH;
+    $progress = strtr($progress, [':LINES:' => $lines]);
+    $ttyOpen = transferProgressTtyOpen();
+    $ttyClose = transferProgressTtyClose();
 
     // `set -e` est indispensable : sans lui, un rsync en échec renverrait
     // silencieusement « 0 fichier à transférer ».
@@ -941,15 +969,19 @@ function transferRsync(?Host $from, string $fromPath, ?Host $to, string $toPath,
         set -o pipefail
         :RSYNC: | {
             dep_last=-100
+        :TTY_OPEN:
             while IFS= read -r -d $'\r' dep_line; do
                 set -- $dep_line
                 dep_pct=${2%\%}
                 case $dep_pct in (*[!0-9]*|'') continue;; esac
-                if [ "$dep_pct" -ge "$((dep_last + 10))" ]; then
+                if [ -n "$dep_tty" ]; then
+                    printf '\r      … %s transférés (%s, %s, reste %s)\033[K' "$2" "$1" "$3" "$4" >&3
+                elif [ "$dep_pct" -ge "$((dep_last + 10))" ]; then
                     dep_last=$dep_pct
                     printf '   … %s transférés (%s, %s, reste %s)\n' "$2" "$1" "$3" "$4"
                 fi
             done
+        :TTY_CLOSE:
             # Ce qui suit le dernier \r porte le bilan --stats de rsync. Il lève
             # l'ambiguïté d'un transfert à 0 % : rsync n'envoie que ce qui diffère,
             # donc « 0 fichier » signifie que la destination était déjà à jour, et
@@ -962,7 +994,11 @@ function transferRsync(?Host $from, string $fromPath, ?Host $to, string $toPath,
                       -e 's/ bytes$/ octets/' || true
         }
         SH,
-        [':RSYNC:' => $rsync],
+        [
+            ':RSYNC:' => $rsync,
+            ':TTY_OPEN:' => transferProgressTtyOpen(),
+            ':TTY_CLOSE:' => transferProgressTtyClose(),
+        ],
     );
 
     transferRun($runOn, $script, ['timeout' => 14400, 'real_time_output' => true]);

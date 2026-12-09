@@ -81,6 +81,13 @@ cas('valeurs par défaut', static function (): void {
     }
 });
 
+cas('transfer_progress_tty : le terminal par défaut', static function (): void {
+    $h = hote('brut', array('_brut' => true));
+    verifie('défaut', dans($h, static function () {
+        return get('transfer_progress_tty');
+    }), '/dev/tty');
+});
+
 cas('tâches déclarées, visibles ou cachées, once', static function (): void {
     $taches = Deployer::get()->tasks;
 
