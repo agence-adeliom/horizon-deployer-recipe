@@ -81,6 +81,32 @@ set('transfer_backup_dir', '{{deploy_path}}/.dep/backups');
 // set('uploads_path', 'wp-content/uploads');
 set('uploads_path', 'web/app/uploads');
 
+// uploads:pull --minimal : l'essentiel des uploads, sans ce qui pèse et ne sert pas en
+// local. Le plafond (format de rsync --max-size : 500K, 1M, 1.5M ; vide = aucun) vaut
+// fichier par fichier : un original trop lourd est écarté, ses miniatures restent.
+// Les motifs sont ceux de rsync --exclude ; un « / » initial les ancre à la racine des
+// uploads. Pour en ajouter : set('uploads_pull_minimal_exclude', array_merge(get('uploads_pull_minimal_exclude'), ['*.psd']));
+set('uploads_pull_minimal_max_size', '1M');
+set('uploads_pull_minimal_exclude', [
+    '/gravity_forms/',
+    '/ShortpixelBackups/',
+    '/backup/',
+    '/wc-logs/',
+    '/woocommerce_uploads/',
+    '/wpforms/',
+    '/elementor/css/',
+    '/et-cache/',
+    '*.mp4',
+    '*.mov',
+    '*.m4v',
+    '*.webm',
+    '*.avi',
+    '*.zip',
+    '*.rar',
+    '*.7z',
+    '*.tar.gz',
+]);
+
 // WP-CLI local. Les tâches s'exécutent dans le conteneur DDEV, où `wp` est dans le PATH.
 //
 // Le PATH ne suffit pourtant pas à désigner un binaire utilisable : un projet qui
@@ -270,6 +296,7 @@ set('bin/wp', function () {
 });
 
 option('favicon-only', null, InputOption::VALUE_NONE, 'uploads:pull : ne récupère que le favicon du site (site_icon) au lieu de tous les uploads');
+option('minimal', null, InputOption::VALUE_NONE, 'uploads:pull : ne récupère que l\'essentiel des uploads (exclusions et plafond de taille), favicon compris');
 option('fix-collations', null, InputOption::VALUE_NONE, 'db:pull / db:push : réécrit les collations du dump absentes de la destination au lieu d\'échouer');
 option('from', null, InputOption::VALUE_REQUIRED, 'Environnement source : local ou alias d\'hôte');
 option('to', null, InputOption::VALUE_REQUIRED, 'Environnement de destination : alias d\'hôte');
@@ -2469,6 +2496,54 @@ function transferFaviconFiles(?Host $env): array
     }
 
     return array_values(array_unique($files));
+}
+
+/**
+ * Options rsync du mode minimal de uploads:pull : un --exclude par motif, dans l'ordre
+ * du réglage, puis le plafond de taille.
+ *
+ * Le plafond s'applique fichier par fichier, et non par média : un original de 6 Mo
+ * est écarté mais ses miniatures restent, ce qui suffit à l'affichage partout où le
+ * thème n'appelle pas la taille « full ».
+ *
+ * Les réglages sont contrôlés ici, avant toute commande : un plafond mal écrit
+ * (« 1 Mo ») ferait échouer rsync en plein transfert.
+ *
+ * @return string[]
+ */
+function transferMinimalRsyncOptions(): array
+{
+    $patterns = get('uploads_pull_minimal_exclude');
+    $patterns = is_array($patterns) ? array_values($patterns) : array($patterns);
+    $options = array();
+
+    foreach ($patterns as $pattern) {
+        $pattern = (string) $pattern;
+
+        if (trim($pattern) === '' || strpbrk($pattern, "\r\n") !== false) {
+            throw new \InvalidArgumentException(sprintf(
+                'Motif invalide dans uploads_pull_minimal_exclude : « %s » (vide ou sur plusieurs lignes).',
+                $pattern,
+            ));
+        }
+
+        $options[] = '--exclude=' . $pattern;
+    }
+
+    $maxSize = trim((string) get('uploads_pull_minimal_max_size'));
+
+    if ($maxSize !== '') {
+        if (!preg_match('/^\d+(\.\d+)?[KMGkmg]?$/', $maxSize)) {
+            throw new \InvalidArgumentException(sprintf(
+                'Valeur invalide pour uploads_pull_minimal_max_size : « %s » (attendu : 500K, 1M, 1.5M, ou vide).',
+                $maxSize,
+            ));
+        }
+
+        $options[] = '--max-size=' . $maxSize;
+    }
+
+    return $options;
 }
 
 /**

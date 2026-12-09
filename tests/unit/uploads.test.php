@@ -1,6 +1,7 @@
 <?php
 /*
- * Uploads : transferFaviconFiles, transferPullFavicon (uploads:pull --favicon-only), transferUploadsPath.
+ * Uploads : transferFaviconFiles, transferPullFavicon (uploads:pull --favicon-only), transferMinimalRsyncOptions,
+ * transferPullMinimal (uploads:pull --minimal), transferUploadsPath.
  */
 
 namespace Deployer;
@@ -126,4 +127,45 @@ cas('transferUploadsPath : deux liens symboliques traversés (exécution réelle
     symlink("$racine/shared/web/app/uploads", "$racine/releases/7/web/app/uploads");
 
     verifie('chemin réel dans shared/', transferUploadsPath(hote('production', array('deploy_path' => $racine))), realpath("$racine/shared/web/app/uploads"));
+});
+
+cas('transferMinimalRsyncOptions : filtres et plafond', static function (): void {
+    $h = hote('production');
+    $options = dans($h, static function (): array {
+        return transferMinimalRsyncOptions();
+    });
+    verifie('nombre d\'options par défaut', count($options), 18);
+    verifie('première exclusion', $options[0], '--exclude=/gravity_forms/');
+    verifie('plafond en dernier', end($options), '--max-size=1M');
+
+    $h->set('uploads_pull_minimal_max_size', '');
+    $options = dans($h, static function (): array {
+        return transferMinimalRsyncOptions();
+    });
+    verifie('plafond vide : aucun --max-size', count(preg_grep('/^--max-size/', $options)), 0);
+
+    $h->set('uploads_pull_minimal_exclude', '*.psd');
+    $h->set('uploads_pull_minimal_max_size', '500K');
+    verifie('motif unique en chaîne', dans($h, static function (): array {
+        return transferMinimalRsyncOptions();
+    }), array('--exclude=*.psd', '--max-size=500K'));
+
+    foreach (array('1 Mo', 'abc') as $plafond) {
+        $h->set('uploads_pull_minimal_max_size', $plafond);
+        leve("plafond « $plafond » refusé", static function () use ($h): void {
+            dans($h, static function (): array {
+                return transferMinimalRsyncOptions();
+            });
+        }, \InvalidArgumentException::class, 'uploads_pull_minimal_max_size');
+    }
+
+    $h->set('uploads_pull_minimal_max_size', '1M');
+    foreach (array('' => 'vide', "a\nb" => 'saut de ligne') as $motif => $libelle) {
+        $h->set('uploads_pull_minimal_exclude', array('*.zip', $motif));
+        leve("motif $libelle refusé", static function () use ($h): void {
+            dans($h, static function (): array {
+                return transferMinimalRsyncOptions();
+            });
+        }, \InvalidArgumentException::class, 'uploads_pull_minimal_exclude');
+    }
 });

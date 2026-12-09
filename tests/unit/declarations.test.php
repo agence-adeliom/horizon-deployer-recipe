@@ -15,6 +15,7 @@ cas('options de la ligne de commande', static function (): void {
     $definition = Deployer::get()->inputDefinition;
     $attendues = array(
         'favicon-only' => false,
+        'minimal' => false,
         'fix-collations' => false,
         'from' => true,
         'to' => true,
@@ -51,6 +52,26 @@ cas('valeurs par défaut', static function (): void {
         'transfer_backup_keep' => 10,
         'transfer_wp_php_args' => "-d 'error_reporting=E_ALL & ~E_DEPRECATED & ~E_USER_DEPRECATED'",
         'roles_check' => true,
+        'uploads_pull_minimal_max_size' => '1M',
+        'uploads_pull_minimal_exclude' => array(
+            '/gravity_forms/',
+            '/ShortpixelBackups/',
+            '/backup/',
+            '/wc-logs/',
+            '/woocommerce_uploads/',
+            '/wpforms/',
+            '/elementor/css/',
+            '/et-cache/',
+            '*.mp4',
+            '*.mov',
+            '*.m4v',
+            '*.webm',
+            '*.avi',
+            '*.zip',
+            '*.rar',
+            '*.7z',
+            '*.tar.gz',
+        ),
     );
 
     foreach ($attendues as $cle => $valeur) {
