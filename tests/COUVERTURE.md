@@ -7,10 +7,10 @@ Deux suites complémentaires :
 
 ## Résumé
 
-- 106 fonctions dans `recipe/horizon-transfer.php` : les 106 ont des tests unitaires. Pour 48 d'entre elles, une partie du comportement ne se voit qu'en intégration : SSH, WP-CLI et MariaDB réels, questions proxifiées entre worker et master. La colonne « Reste à l'intégration » le détaille.
+- 111 fonctions dans `recipe/horizon-transfer.php` : les 111 ont des tests unitaires. Pour 53 d'entre elles, une partie du comportement ne se voit qu'en intégration : SSH, WP-CLI et MariaDB réels, questions proxifiées entre worker et master. La colonne « Reste à l'intégration » le détaille.
 - 15 tâches, 6 réglages calculés (closures) et les 7 réglages `http_auth*` : tous sont couverts en unitaire. Les quatre tâches de transfert y sont testées entières, avec un hôte `localhost()` seulement (sans SSH).
 - Authentification HTTP (26 fonctions `httpAuth*`, `http-auth:setup`, `http-auth:update`, `http-auth:remove`, `deploy:http-auth`) : aucun scénario d'intégration pour l'instant. Les serveurs de test n'ont pas de serveur web, et le scénario `90-http-auth` demande d'y ajouter Apache.
-- 43 mutations représentatives du recipe, réparties sur les 14 fichiers d'avant l'authentification HTTP, font toutes échouer la suite. Le fichier `http-auth` a été vérifié pendant son écriture par des mutations ponctuelles (sonde, remise en état, droits, échappement curl), non comptées ici.
+- 45 mutations représentatives du recipe, réparties sur les 14 fichiers d'avant l'authentification HTTP, font toutes échouer la suite. Le fichier `http-auth` a été vérifié pendant son écriture par des mutations ponctuelles (sonde, remise en état, droits, échappement curl), non comptées ici.
 - Bugs exposés, marqués `casBug()` (signalés sans faire échouer la suite, qui échoue s'ils disparaissent) : voir « Bugs connus » en fin de document.
 
 ## Fonctions
@@ -29,6 +29,8 @@ Deux suites complémentaires :
 | `transferWpRun` | `execution` | `cd {{current_path}}` réel, pipes et `pipefail` sur le serveur | Tous |
 | `transferTest` | `execution` | | `40-uploads-push`, `60-roles` (`roles:status`) |
 | `transferWpBin` | `wp-cli` | | Tous |
+| `transferWpServerBin` | `wp-cli` (phar, PATH, téléchargement) | Téléchargement réel du phar | Tous (WP-CLI dans le PATH) |
+| `transferWpPreferProject` | `wp-cli` (exécution réelle : valeur calculée une fois, WP-CLI du projet ou phar selon la release, framework sans bundle, entrée standard et code de sortie transmis) | `boot-fs.php` d'un vrai WP-CLI de projet sur un serveur | Non couvert (pas de WP-CLI dans le vendor des projets de test) |
 | `transferWpLastLine` | `wp-cli` | | `10-db-pull`, `30-db-push` (URLs lues) |
 | `transferWpIsInstalled` | `wp-cli` | Sortie réelle de WP-CLI | `30-db-push`, `50-deploy` |
 | `transferWpHasCommand` | `wp-cli` | `wp cli cmd-dump` réel, WP-CLI amputé de ses commandes | `10-db-pull`, `30-db-push` (WP-CLI complet seulement) |
@@ -79,7 +81,10 @@ Deux suites complémentaires :
 | `transferCollationFallback` | `base` | | `70-collations` (`utf8mb4_0900_ai_ci` → `utf8mb4_unicode_ci`) |
 | `transferImportHooks` | `base` | Commandes du projet réelles | `30-db-push` (avant, après, échec qui annule) |
 | `transferDbDropTables` | `base` (installé, base vide, tables restantes, préfixe illisible) | `DROP TABLE` réel sur une base partielle | |
-| `transferDbImport` | `base` (pipefail réel) | `wp db clean` et import réels, `--fix-collations` sur un vrai dump MySQL 8 | `10`, `30`, `70` (refus sans rien supprimer, `--fix-collations`) |
+| `transferDbImportProbe` | `base` (sonde réussie, en échec, commande en échec) | Client mysql réel | Indirect (`10`, `30` : sonde réussie) |
+| `transferDbBinaryModeUnsupported` | `base` | Message d'un vrai client mysql 5.5 | Non couvert (MariaDB 10.11 connaît `--binary-mode`) |
+| `transferDbImportMode` | `base` (import, repli sondé, repli impossible, autre cause : rien de supprimé ; repli réel par `wp db query`) | WP-CLI 3 face à un vrai client mysql 5.5 | Non couvert (client récent sur les serveurs de test) |
+| `transferDbImport` | `base` (pipefail réel, sonde d'import avant la suppression) | `wp db clean` et import réels, `--fix-collations` sur un vrai dump MySQL 8 | `10`, `30`, `70` (refus sans rien supprimer, `--fix-collations`) |
 | `transferFaviconFiles` | `uploads` | Métadonnées réelles | `20-uploads-pull` |
 | `transferPullFavicon` | `uploads` | rsync réel depuis le serveur | `20-uploads-pull` (base locale, repli distant, fichier absent, refus) |
 | `transferMinimalRsyncOptions` | `uploads` | | Non couvert |
@@ -153,7 +158,7 @@ Deux suites complémentaires :
 | `http_auth`, `http_auth_user`, `http_auth_realm`, `http_auth_htaccess`, `http_auth_htpasswd`, `http_auth_bcrypt_cost`, `http_auth_except_paths`, `http_auth_allow_ips` | `http-auth` (défauts, surcharges par hôte) | | Non couvert (pas encore de scénario `90-http-auth`) |
 | Points d'accroche et `fail()` | `declarations` | Ordre d'exécution réel dans `dep deploy` | `60-roles` (ordre réel dans `dep deploy`), `30` (`fail()`) |
 | Options, défauts, marqueur de version | `declarations` | | Indirect (`--strategy`, `--checksum`, `--fix-collations`, `--favicon-only`, `--from`, `--to` ; `--minimal` non couvert) |
-| `bin/wp_local`, `bin/wp` | `wp-cli` | Téléchargement réel du phar | Tous (WP-CLI dans le PATH ; pas de téléchargement du phar) |
+| `bin/wp_local`, `bin/wp`, `transfer_wp_prefer_project` | `wp-cli` | Téléchargement réel du phar | Tous (WP-CLI dans le PATH ; pas de téléchargement du phar) |
 | `transfer_protected`, `transfer_local_tmp_dir` | `environnements`, `declarations` | | `30`, `40`, `61` |
 | `build_check_paths`, `roles_check_file` | `build-check`, `roles` | | `50-deploy`, `60-roles` (valeurs par défaut) |
 

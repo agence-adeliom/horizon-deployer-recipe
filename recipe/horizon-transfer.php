@@ -31,6 +31,9 @@
 |    défaut si l'alias ou le stage contient « prod ») ;
 |  - avant tout import, la base de la destination est dumpée et CONSERVÉE dans
 |    {{transfer_backup_dir}} ;
+|  - aucune table n'est supprimée avant qu'un import de test (SELECT 1) ait réussi
+|    avec la commande de l'import réel (repli sur `wp db query` pour un client mysql
+|    qui ne connaît pas --binary-mode) ;
 |  - chaque `dep deploy` vérifie d'abord que le code local, d'où sont buildés les
 |    assets, est exactement le commit déployé (build:check) ;
 |  - pour un projet doté du mu-plugin adeliom-roles seulement, chaque `dep deploy`
@@ -57,7 +60,7 @@ use Symfony\Component\Console\Output\OutputInterface;
 // donc la redéclaration est fatale avant même qu'un `if (defined(...)) return;`
 // n'ait pu s'exécuter. La constante ci-dessous sert donc de marqueur de version,
 // utile pour tester la présence du recipe depuis un deploy.php.
-define('HORIZON_TRANSFER_RECIPE', '1.12.0');
+define('HORIZON_TRANSFER_RECIPE', '1.13.0');
 
 /*
 |--------------------------------------------------------------------------
@@ -279,27 +282,25 @@ set('roles_check_file', static function (): string {
     return 'web/app/mu-plugins/adeliom-roles/roles.php';
 });
 
+// Préférer le WP-CLI du projet (vendor/wp-cli/wp-cli-bundle) quand le répertoire d'où
+// WP-CLI est lancé en contient un. Sans cela, le phar (ou le `wp` du serveur) et le
+// vendor du projet se mélangent : l'autoload Composer de Bedrock, chargé par
+// wp-config.php, est prioritaire et sert les classes WP-CLI pas encore chargées par le
+// phar (phar 2.10 + vendor 3.0.1 : Fatal error dans `wp search-replace`). À false pour
+// toujours lancer le binaire ci-dessous.
+set('transfer_wp_prefer_project', true);
+
 // WP-CLI distant, installé à la demande s'il n'est pas disponible. Défini ici pour
 // que le recipe soit autonome ; un projet qui définit son propre `bin/wp` après le
 // require de ce fichier garde la main.
 set('bin/wp', function () {
-    if (test('[ -f {{deploy_path}}/.dep/wp-cli.phar ]')) {
-        return '{{bin/php}} {{transfer_wp_php_args}} {{deploy_path}}/.dep/wp-cli.phar';
+    $bin = transferWpServerBin();
+
+    if (!get('transfer_wp_prefer_project')) {
+        return $bin;
     }
 
-    if (commandExist('wp')) {
-        return 'wp';
-    }
-
-    warning('WP-CLI introuvable. Installation dans "{{deploy_path}}/.dep/wp-cli.phar".');
-
-    // -fsS et non -o seul : sans -f, curl écrit la page d'erreur HTTP DANS le fichier
-    // et rend malgré tout 0. Le `test -f` de la première branche accepterait alors
-    // pour toujours un wp-cli.phar de quelques octets contenant « 404: Not Found », et
-    // tout appel WP-CLI casserait sur une erreur PHP — y compris ceux de db:pull.
-    run('curl -fsS -o {{deploy_path}}/.dep/wp-cli.phar https://raw.githubusercontent.com/wp-cli/builds/gh-pages/phar/wp-cli.phar');
-
-    return '{{bin/php}} {{transfer_wp_php_args}} {{deploy_path}}/.dep/wp-cli.phar';
+    return transferWpPreferProject(parse('{{bin/php}} {{transfer_wp_php_args}}'), parse($bin));
 });
 
 option('favicon-only', null, InputOption::VALUE_NONE, 'uploads:pull : ne récupère que le favicon du site (site_icon) au lieu de tous les uploads');
@@ -495,6 +496,74 @@ function transferTest(?Host $env, string $command): bool
 function transferWpBin(?Host $env): string
 {
     return $env === null ? '{{bin/wp_local}}' : '{{bin/wp}}';
+}
+
+/**
+ * WP-CLI du serveur, sans tenir compte du projet : phar du recipe s'il existe, sinon
+ * `wp` du PATH, sinon téléchargement du phar. À appeler dans le contexte de l'hôte
+ * (closure `bin/wp`). Rend une commande avec ses {{placeholders}}.
+ */
+function transferWpServerBin(): string
+{
+    if (test('[ -f {{deploy_path}}/.dep/wp-cli.phar ]')) {
+        return '{{bin/php}} {{transfer_wp_php_args}} {{deploy_path}}/.dep/wp-cli.phar';
+    }
+
+    if (commandExist('wp')) {
+        return 'wp';
+    }
+
+    warning('WP-CLI introuvable. Installation dans "{{deploy_path}}/.dep/wp-cli.phar".');
+
+    // -fsS et non -o seul : sans -f, curl écrit la page d'erreur HTTP DANS le fichier
+    // et rend malgré tout 0. Le `test -f` de la première branche accepterait alors
+    // pour toujours un wp-cli.phar de quelques octets contenant « 404: Not Found », et
+    // tout appel WP-CLI casserait sur une erreur PHP — y compris ceux de db:pull.
+    run('curl -fsS -o {{deploy_path}}/.dep/wp-cli.phar https://raw.githubusercontent.com/wp-cli/builds/gh-pages/phar/wp-cli.phar');
+
+    return '{{bin/php}} {{transfer_wp_php_args}} {{deploy_path}}/.dep/wp-cli.phar';
+}
+
+/**
+ * Commande WP-CLI qui choisit, À CHAQUE EXÉCUTION, le WP-CLI du projet s'il est dans le
+ * répertoire courant, et $fallback sinon. Fonction pure.
+ *
+ * Le choix se fait dans le shell et non en PHP, pour deux raisons :
+ *
+ *  - Deployer garde la valeur de `bin/wp` une fois calculée (par hôte, et d'une tâche à
+ *    l'autre). Un choix figé au premier appel vaudrait pour toutes les releases : pendant
+ *    `dep deploy`, deploy:db-backup lance WP-CLI dans la release en ligne et wp:update-db
+ *    dans la nouvelle, dont les vendor peuvent différer ;
+ *  - c'est le vendor du répertoire courant que charge wp-config.php (Bedrock : wp-cli.yml
+ *    à la racine du projet). {{release_or_current_path}} ne le désigne pas toujours : avant
+ *    `deploy:symlink`, il vaut la nouvelle release alors que deploy:db-backup tourne dans
+ *    {{current_path}}.
+ *
+ * Toutes les commandes WP-CLI du recipe tournent à la racine d'une release
+ * (transferWpRun() : within('{{current_path}}')). Ailleurs (dossier personnel, autre
+ * dossier), pas de vendor : $fallback, comme avant.
+ *
+ * Le paquet wp-cli/wp-cli-bundle est exigé en plus de boot-fs.php : wp-cli/wp-cli seul est
+ * le framework sans aucune commande (ni `db`, ni `search-replace`).
+ *
+ * Les valeurs sont résolues avant l'appel ($php contient des apostrophes) : le script est
+ * échappé d'un bloc. `exec` garde l'entrée standard (imports par pipe) et le code de sortie.
+ *
+ * @param string $php      PHP et ses options (`{{bin/php}} {{transfer_wp_php_args}}` résolu)
+ * @param string $fallback WP-CLI à lancer hors projet (résolu)
+ */
+function transferWpPreferProject(string $php, string $fallback): string
+{
+    $boot = 'vendor/wp-cli/wp-cli/php/boot-fs.php';
+
+    $script = sprintf(
+        'if [ -f %1$s ] && [ -d vendor/wp-cli/wp-cli-bundle ]; then exec %2$s %1$s "$@"; fi; exec %3$s "$@"',
+        $boot,
+        trim($php),
+        trim($fallback),
+    );
+
+    return 'sh -c ' . escapeshellarg($script) . ' wp';
 }
 
 /**
@@ -2432,6 +2501,111 @@ function transferDbDropTables(?Host $env): void
 }
 
 /**
+ * Fait passer une requête inoffensive (`SELECT 1;`) par stdin dans `wp db <sous-commande>`,
+ * avec le même binaire, le même répertoire et les mêmes options que l'import réel. Ne
+ * touche à aucune donnée.
+ *
+ * @return array{0: bool, 1: string} [réussite, sortie de WP-CLI et du client mysql]
+ */
+function transferDbImportProbe(?Host $env, string $subcommand): array
+{
+    $command = sprintf(
+        "printf 'SELECT 1;\\n' | %s db %s --skip-plugins --skip-themes",
+        transferWpBin($env),
+        $subcommand,
+    );
+
+    try {
+        $output = transferWpRun($env, "if $command 2>&1; then echo '+dep-probe-ok'; fi");
+    } catch (\Throwable $e) {
+        return [false, trim($e->getMessage())];
+    }
+
+    return [
+        strpos($output, '+dep-probe-ok') !== false,
+        trim(str_replace('+dep-probe-ok', '', $output)),
+    ];
+}
+
+/**
+ * Vrai si le client mysql a refusé l'option --binary-mode : WP-CLI 3 l'ajoute toujours à
+ * `wp db import` (sans moyen de la retirer), et elle n'existe qu'à partir de MySQL 5.6.3.
+ * Messages connus : « mysql: unknown option '--binary-mode' » (MySQL),
+ * « unknown variable 'binary-mode' » (fichier d'options).
+ */
+function transferDbBinaryModeUnsupported(string $output): bool
+{
+    return preg_match('/unknown (option|variable)[^\n]*binary[-_]mode/i', $output) === 1;
+}
+
+/**
+ * Prouve, AVANT toute suppression de tables, que l'import passera sur l'environnement.
+ *
+ * Rend 'import' (`wp db import -`, le cas courant) ou 'query' : repli quand le client
+ * mysql refuse --binary-mode (WP-CLI 3 et client mysql < 5.6.3). Le repli envoie le dump à
+ * `wp db query` par stdin : WP-CLI lance alors le même client mysql, avec les mêmes
+ * identifiants lus dans wp-config.php (mot de passe passé par MYSQL_PWD, jamais dans une
+ * commande), le même DB_HOST (port ou socket), le même DB_CHARSET et le même sql_mode,
+ * mais sans --binary-mode : c'est l'import de WP-CLI 2. Le repli est sondé à son tour.
+ *
+ * @throws \RuntimeException si aucun des deux ne peut marcher : rien n'a été supprimé
+ */
+function transferDbImportMode(?Host $env): string
+{
+    $label = transferEnvLabel($env);
+    [$ok, $output] = transferDbImportProbe($env, 'import -');
+
+    if ($ok) {
+        return 'import';
+    }
+
+    $explain = static function (string $text): string {
+        $lines = [];
+
+        foreach (explode("\n", $text) as $line) {
+            if (trim($line) !== '') {
+                $lines[] = '   ' . trim($line);
+            }
+        }
+
+        return $lines === [] ? '   (aucune sortie)' : implode("\n", $lines);
+    };
+
+    $command = sprintf('   Commande : %s db import - --skip-plugins --skip-themes', transferResolve($env, transferWpBin($env)));
+
+    if (!transferDbBinaryModeUnsupported($output)) {
+        throw new \RuntimeException(sprintf(
+            "L'import de test a échoué sur « %s » : rien n'a été supprimé.\n%s\n%s",
+            $label,
+            $command,
+            $explain($output),
+        ));
+    }
+
+    [$fallbackOk, $fallbackOutput] = transferDbImportProbe($env, 'query');
+
+    if (!$fallbackOk) {
+        throw new \RuntimeException(sprintf(
+            "Import impossible sur « %s » : rien n'a été supprimé.\n"
+            . "   Le client mysql ne connaît pas --binary-mode, que WP-CLI 3 ajoute toujours à\n"
+            . "   `wp db import` (option apparue avec MySQL 5.6.3). Le repli par `wp db query` a\n"
+            . "   échoué lui aussi :\n%s\n"
+            . "   Mettre à jour le client mysql du serveur, ou utiliser WP-CLI 2.\n%s",
+            $label,
+            $explain($fallbackOutput),
+            $command,
+        ));
+    }
+
+    info(sprintf(
+        '   Le client mysql de « %s » ne connaît pas --binary-mode, que WP-CLI 3 ajoute à `wp db import` : import par `wp db query`.',
+        $label,
+    ));
+
+    return 'query';
+}
+
+/**
  * Vide la base d'un environnement puis y importe un dump gzippé.
  *
  * On passe par un pipe gunzip → wp db import avec `set -o pipefail`, sans quoi un
@@ -2525,6 +2699,11 @@ function transferDbImport(?Host $env, string $dumpGz): void
     // préfixe de la destination, ce qui suffit avant un import et épargne les autres
     // applications d'une base partagée. Base sans WordPress installé : voir
     // transferDbDropTables().
+    // Vérifié AVANT la suppression encore : un import qui échoue après elle laisse une
+    // base vide (WP-CLI 3 et client mysql 5.5 : « unknown option '--binary-mode' »).
+    info('🔎 Contrôle de l\'import...');
+    $mode = transferDbImportMode($env);
+
     info(sprintf('🗑️  Suppression des tables de <comment>%s</comment>...', $label));
     transferDbDropTables($env);
 
@@ -2536,17 +2715,20 @@ function transferDbImport(?Host $env, string $dumpGz): void
         $filter .= ' -e ' . escapeshellarg(sprintf('s/%s/%s/g', $from, $to));
     }
 
-    info('📥 Import du dump...');
-    transferWpRun(
-        $env,
-        sprintf(
-            'set -o pipefail; gunzip -c %s |%s %s db import - --skip-plugins --skip-themes',
-            escapeshellarg($dumpGz),
-            $filter === '' ? '' : " sed$filter |",
+    $read = 'gunzip -c ' . escapeshellarg($dumpGz) . ($filter === '' ? '' : " | sed$filter");
+
+    // Repli (voir transferDbImportMode()) : les réglages que `wp db import` passe en
+    // --init-command (unique_checks, foreign_key_checks) sont envoyés en tête du flux.
+    $command = $mode === 'import'
+        ? sprintf('set -o pipefail; %s | %s db import - --skip-plugins --skip-themes', $read, $bin)
+        : sprintf(
+            "set -o pipefail; { printf 'SET unique_checks = 0; SET foreign_key_checks = 0;\\n'; %s; } | %s db query --skip-plugins --skip-themes",
+            $read,
             $bin,
-        ),
-        ['timeout' => 7200, 'real_time_output' => true],
-    );
+        );
+
+    info('📥 Import du dump...');
+    transferWpRun($env, $command, ['timeout' => 7200, 'real_time_output' => true]);
 
     info('✅ Base à jour.');
 }

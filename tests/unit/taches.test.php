@@ -77,7 +77,7 @@ cas('db:pull : import local, hooks, réécriture d\'URLs', static function (): v
     $ordre = array(
         'hook avant' => tachesRang('/acorn snapshot/', 'local'),
         'suppression des tables' => tachesRang('/db clean/', 'local'),
-        'import' => tachesRang('/db import/', 'local'),
+        'import' => tachesRang('/^set -o pipefail.*db import/', 'local'),
         'réécriture' => tachesRang("/search-replace 'https:\\/\\/boite\\.test' 'https:\\/\\/local\\.test'/", 'local'),
         'hook après' => tachesRang('/acorn restore/', 'local'),
     );
@@ -87,7 +87,7 @@ cas('db:pull : import local, hooks, réécriture d\'URLs', static function (): v
     $trie = $ordre;
     asort($trie);
     verifie('dans cet ordre', array_keys($trie), array_keys($ordre));
-    contient('import du dump téléchargé', Shell::appel('/db import/')['commande'] ?? '', "gunzip -c '" . getenv('DEPLOYER_ROOT') . '/db-' . $boite->getAlias() . '-');
+    contient('import du dump téléchargé', Shell::appel('/^set -o pipefail.*db import/')['commande'] ?? '', "gunzip -c '" . getenv('DEPLOYER_ROOT') . '/db-' . $boite->getAlias() . '-');
 });
 
 cas('uploads:pull -n : archive sur la source, téléchargée, jamais extraite', static function (): void {
@@ -172,7 +172,7 @@ cas('db:push : export, sauvegarde de la destination, import, nettoyage, réécri
         'sauvegarde de la destination' => tachesRang('/db export .*\.dep\/backups\//', $alias),
         'transfert' => tachesRang('/^set -o pipefail\nrsync /', 'local'),
         'suppression des tables' => tachesRang('/db clean/', $alias),
-        'import' => tachesRang('/db import/', $alias),
+        'import' => tachesRang('/^set -o pipefail.*db import/', $alias),
         'nettoyage' => tachesRang('/^rm -rf /', $alias),
     );
     verifie('étapes présentes', count(array_filter($ordre, static function (int $i): bool {
@@ -181,7 +181,7 @@ cas('db:push : export, sauvegarde de la destination, import, nettoyage, réécri
     $trie = $ordre;
     asort($trie);
     verifie('dans cet ordre', array_keys($trie), array_keys($ordre));
-    contient('dump transféré dans le répertoire de travail de la destination', Shell::appel('/db import/')['commande'] ?? '', "/srv/$alias/.dep/transfer/");
+    contient('dump transféré dans le répertoire de travail de la destination', Shell::appel('/^set -o pipefail.*db import/')['commande'] ?? '', "/srv/$alias/.dep/transfer/");
     contient('réécriture proposée sur la destination', sortie(), "wp search-replace 'https://local.test' 'https://boite.test'");
     aucuneCommande('réécriture refusée : non exécutée', '/^wp search-replace/');
 });

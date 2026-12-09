@@ -58,8 +58,10 @@ require_once __DIR__ . '/vendor/agence-adeliom/horizon-deployer-recipe/recipe/ho
 > qu'aucun garde-fou à l'exécution ne peut intercepter.
 
 Le recipe fournit un défaut pour `bin/wp` (WP-CLI distant, téléchargé à la demande dans
-`{{deploy_path}}/.dep/wp-cli.phar`). Pour le surcharger, redéfinissez-le **après** le
-`require_once`.
+`{{deploy_path}}/.dep/wp-cli.phar`). Quand la release contient le WP-CLI du projet
+(`wp-cli/wp-cli-bundle` dans `vendor/`), c'est lui qui est lancé (voir
+[Quel WP-CLI sur le serveur ?](#quel-wp-cli-sur-le-serveur-)). Pour surcharger `bin/wp`,
+redéfinissez-le **après** le `require_once`.
 
 Le recipe modifie le comportement de `dep deploy` à six endroits, chacun désarmable :
 
@@ -709,7 +711,9 @@ Limites connues :
   Ce dump est conservé : il survit au nettoyage.
 - **Rien n'est vidé tant que l'import n'est pas jouable.** Avant de supprimer les tables, le recipe
   vérifie que la commande `wp db` existe et que les collations du dump sont acceptées par
-  la destination. Sans ces contrôles, l'échec survient sur une base déjà vide.
+  la destination. Il importe ensuite une requête inoffensive (`SELECT 1;`) avec la commande
+  exacte de l'import réel. Sans ces contrôles, l'échec survient sur une base déjà vide (voir
+  [Import et client mysql ancien](#import-et-client-mysql-ancien---binary-mode)).
 - **Seules les tables du site sont supprimées avant l'import** (`wp db clean`, préfixe de
   la destination), jamais la base elle-même : les hébergements mutualisés comme OVH
   refusent `DROP DATABASE`, et une base partagée peut contenir d'autres applications.
@@ -905,6 +909,37 @@ ddev config --database=mysql:8.0 && ddev restart
 `.ddev/config.yaml` étant versionné, ce choix engage l'équipe : chacun·e devra recréer sa
 base locale.
 
+## Import et client mysql ancien (`--binary-mode`)
+
+WP-CLI 3 ajoute toujours `--binary-mode` au client `mysql` lancé par `wp db import`, sans
+moyen de le retirer. Cette option n'existe qu'à partir de MySQL 5.6.3. Un serveur dont le
+client est plus ancien (MySQL 5.5, même devant un serveur MariaDB récent) répond
+`mysql: unknown option '--binary-mode'`. WP-CLI 2 ne l'ajoutait pas à l'import.
+
+Le recipe le détecte avant de supprimer quoi que ce soit, en important `SELECT 1;` par
+l'entrée standard avec le même binaire. Il bascule alors sur `wp db query`, qui lance le
+même client avec les mêmes identifiants, sans `--binary-mode` :
+
+```
+🔎 Contrôle de l'import...
+   Le client mysql de « staging » ne connaît pas --binary-mode, que WP-CLI 3 ajoute à `wp db import` : import par `wp db query`.
+🗑️  Suppression des tables de staging...
+📥 Import du dump...
+```
+
+Ce repli est lui aussi sondé avant la suppression. S'il échoue, la tâche s'arrête avec la
+sortie du client et **rien n'est supprimé**. Toute autre erreur de la sonde (accès refusé,
+base injoignable) arrête la tâche de la même façon, sans repli.
+
+Le recipe ne lit jamais les identifiants de la base. WP-CLI les prend dans `wp-config.php`
+et passe le mot de passe au client par la variable `MYSQL_PWD`, absente de toute ligne de
+commande et de la sortie `-vvv`. `DB_HOST` (port ou socket), `DB_CHARSET` et le `sql_mode`
+compatible WordPress sont appliqués comme pour `wp db import`. Le recipe envoie en tête du
+flux les deux réglages que `wp db import` passe d'habitude au client
+(`SET unique_checks = 0; SET foreign_key_checks = 0;`). Le tube garde `set -o pipefail`.
+
+La solution de fond reste un client `mysql` à jour sur le serveur.
+
 ## Récupérer le seul favicon
 
 Un dossier uploads pèse couramment plusieurs gigaoctets, alors que rendre un onglet de
@@ -1030,6 +1065,37 @@ le CLI (identifiants ou socket différents de ceux du web), et `{{bin/wp}}` tour
 PHP incompatible — la ligne « Binaire » indique lequel a été retenu, un `wp` système pouvant
 être bien plus ancien que le `bin/php` de l'inventaire.
 
+## Quel WP-CLI sur le serveur ?
+
+Un projet Bedrock peut avoir WP-CLI dans son propre `vendor/`, par exemple quand une
+bibliothèque requiert `wp-cli/wp-cli-bundle`. L'autoload Composer du projet, chargé par
+`wp-config.php`, sert alors ses classes WP-CLI au `wp-cli.phar` en cours d'exécution, et les
+deux versions se mélangent. Avec un phar 2.10 et un vendor 3.0.1, `wp search-replace`
+s'arrête ainsi sur :
+
+```
+Fatal error: Uncaught Error: Call to undefined method Search_Replace_Command::json_encode_strip_quotes()
+```
+
+`bin/wp` lance donc le WP-CLI du projet quand le répertoire d'où il est appelé contient
+`vendor/wp-cli/wp-cli/php/boot-fs.php` et `vendor/wp-cli/wp-cli-bundle`. Sinon, il lance le
+binaire du serveur, comme avant (phar du recipe, `wp` du PATH, phar téléchargé). Toutes les
+commandes WP-CLI du recipe tournent à la racine d'une release, et chaque release est donc
+servie par son propre WP-CLI. Pendant `dep deploy`, la sauvegarde d'avant bascule tourne
+dans la release en ligne, et `wp:update-db` dans la nouvelle.
+
+Le choix se fait à chaque exécution, dans le shell : la commande commence par
+`sh -c 'if [ -f vendor/wp-cli/wp-cli/php/boot-fs.php ] && …' wp`. Deployer garde en effet la
+valeur de `bin/wp` une fois calculée, et elle doit rester juste d'une release à l'autre.
+`transfer_wp_php_args` s'applique aux deux binaires PHP. Le paquet `wp-cli/wp-cli` seul ne
+suffit pas, car il ne contient aucune commande.
+
+Pour toujours lancer le binaire du serveur :
+
+```php
+set('transfer_wp_prefer_project', false);
+```
+
 ## Configuration
 
 Surchargeable depuis `deploy.php` ou l'inventaire, **après** le `require_once`.
@@ -1059,13 +1125,14 @@ Surchargeable depuis `deploy.php` ou l'inventaire, **après** le `require_once`.
 | `http_auth_allow_ips` | `[]` | IP servies sans authentification, en plus de `127.0.0.1`, `::1` et des IP détectées pour le serveur. Une adresse ou un réseau par élément (`203.0.113.10`, `10.1`, `198.51.100.0/24`). Derrière un proxy, adresses complètes seulement |
 | `http_auth_proxy_ips` | `[]` | Adresses ou réseaux du reverse proxy placé devant Apache, tels qu'Apache les voit dans `REMOTE_ADDR`. Les IP autorisées sont alors comparées au dernier élément de `X-Forwarded-For` |
 | `transfer_update_db` | `true` | Accroche `wp:update-db` à `deploy:success`. À `false`, la tâche ne fait rien, même lancée à la main |
-| `transfer_wp_php_args` | `-d 'error_reporting=E_ALL & ~E_DEPRECATED & ~E_USER_DEPRECATED'` | Options PHP du `wp-cli.phar` installé par le recipe : masque par défaut les notices de dépréciation qu'une bibliothèque ancienne émet à chaque appel WP-CLI sous PHP 8+. `''` pour garder la configuration PHP du serveur. Sans effet quand `wp` est trouvé dans le PATH |
+| `transfer_wp_prefer_project` | `true` | `bin/wp` lance le WP-CLI du projet (`vendor/wp-cli/wp-cli-bundle`) quand la release d'où il est appelé en contient un, le binaire du serveur sinon. À `false`, toujours le binaire du serveur (voir « Quel WP-CLI sur le serveur ? ») |
+| `transfer_wp_php_args` | `-d 'error_reporting=E_ALL & ~E_DEPRECATED & ~E_USER_DEPRECATED'` | Options PHP du `wp-cli.phar` installé par le recipe et du WP-CLI du projet : masque par défaut les notices de dépréciation qu'une bibliothèque ancienne émet à chaque appel WP-CLI sous PHP 8+. `''` pour garder la configuration PHP du serveur. Sans effet quand `wp` est trouvé dans le PATH |
 | `transfer_progress_tty` | `/dev/tty` | Terminal où s'affichent les compteurs sur une seule ligne des transferts rsync et des simulations lancés depuis cette machine. Sans terminal (CI, ssh sans `-t`) ou à `''`, la progression s'affiche en lignes, tous les 10 % |
 | `uploads_pull_minimal_max_size` | `1M` | Plafond de taille par fichier de `uploads:pull --minimal`, au format de `rsync --max-size` (`500K`, `1M`, `1.5M`). `''` pour aucun plafond |
 | `uploads_pull_minimal_exclude` | dossiers de Gravity Forms, des optimiseurs d'images, de WooCommerce, de WPForms et des caches de constructeurs, vidéos et archives | Motifs `rsync --exclude` écartés par `uploads:pull --minimal`. Un `/` initial ancre le motif à la racine des uploads. Le favicon est copié même s'il correspond |
 | `transfer_search_replace_skip_tables` | `*_wf*` | Tables exclues du search-replace (jokers acceptés) |
 | `bin/wp_local` | premier `wp` du PATH connaissant `wp db` | WP-CLI local. Un projet qui requiert `wp-cli/wp-cli` (le framework seul, sans les commandes) obtient un proxy dans `vendor/bin` prioritaire dans le PATH : il est écarté au profit d'un phar complet |
-| `bin/wp` | phar téléchargé à la demande | WP-CLI distant |
+| `bin/wp` | WP-CLI du projet s'il est dans la release, sinon phar du recipe, `wp` du PATH ou phar téléchargé à la demande | WP-CLI distant. Choisi à chaque exécution selon le répertoire courant |
 | `transfer_local_prefix` | `ddev exec ` | Préfixe des commandes suggérées, tapées depuis l'hôte. `ddev exec` accepte un chemin absolu de binaire, ce que `ddev` refuse |
 
 Options de ligne de commande : `--from`, `--to`, `--strategy=merge|mirror`, `--checksum`, `--precise`,

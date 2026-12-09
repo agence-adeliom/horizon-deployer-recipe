@@ -130,12 +130,13 @@ cas('transferDbImport : contrôles avant suppression, puis clean et import', sta
     transferDbImport($h, '/srv/s/.dep/transfer/x/db.sql.gz');
     $commandes = Shell::commandes();
     verifie('ordre', array_map(static function (string $c): string {
-        return (string) preg_replace('/^(wp \S+ \S+|if wp \S+ \S+|gunzip -c|set -o pipefail).*$/s', '$1', $c);
-    }, $commandes), array('wp cli cmd-dump', 'wp db query', 'gunzip -c', 'if wp core is-installed', 'wp db clean', 'set -o pipefail'));
-    verifie('db clean et non db reset', $commandes[4], 'wp db clean --yes --skip-plugins --skip-themes');
-    verifie('import en pipe avec pipefail', $commandes[5], "set -o pipefail; gunzip -c '/srv/s/.dep/transfer/x/db.sql.gz' | wp db import - --skip-plugins --skip-themes");
+        return (string) preg_replace('/^(wp \S+ \S+|if wp \S+ \S+|if printf|gunzip -c|set -o pipefail).*$/s', '$1', $c);
+    }, $commandes), array('wp cli cmd-dump', 'wp db query', 'gunzip -c', 'if printf', 'if wp core is-installed', 'wp db clean', 'set -o pipefail'));
+    verifie('sonde d\'import avant la suppression', $commandes[3], "if printf 'SELECT 1;\\n' | wp db import - --skip-plugins --skip-themes 2>&1; then echo '+dep-probe-ok'; fi");
+    verifie('db clean et non db reset', $commandes[5], 'wp db clean --yes --skip-plugins --skip-themes');
+    verifie('import en pipe avec pipefail', $commandes[6], "set -o pipefail; gunzip -c '/srv/s/.dep/transfer/x/db.sql.gz' | wp db import - --skip-plugins --skip-themes");
     aucuneCommande('jamais db reset', '/db reset/');
-    $import = Shell::appel('/db import/');
+    $import = Shell::appel('/^set -o pipefail/');
     verifie('délai', $import['timeout'] ?? null, 7200);
     verifie('depuis la release', $import['cwd'] ?? null, '/srv/' . $h->getAlias() . '/current');
 });
@@ -159,7 +160,7 @@ cas('transferDbImport : WordPress non installé et base vide, rien à supprimer'
     aucuneCommande('rien à supprimer', '/DROP TABLE/');
     contient('liste en SQL, préfixe exact', Shell::appel('/information_schema/')['commande'] ?? '', "LEFT(TABLE_NAME, 3) = '\''wp_'\''");
     contient('annoncé', sortie(), 'Base vide : aucune table à supprimer.');
-    uneCommande('import quand même', '/db import/');
+    uneCommande('import quand même', '/^set -o pipefail.*db import/');
 });
 
 cas('transferDbImport : WordPress non installé, tables restantes supprimées en SQL', static function (): void {
@@ -182,7 +183,7 @@ cas('transferDbImport : WordPress non installé, tables restantes supprimées en
 
         return -1;
     };
-    verifie('suppression avant import', $rang('/DROP TABLE/') < $rang('/db import/'), true);
+    verifie('suppression avant import', $rang('/DROP TABLE/') < $rang('/^set -o pipefail/'), true);
 });
 
 cas('transferDbImport : WordPress non installé, préfixe illisible, rien n\'est supprimé', static function (): void {
@@ -194,7 +195,7 @@ cas('transferDbImport : WordPress non installé, préfixe illisible, rien n\'est
         transferDbImport($h, '/x.sql.gz');
     }, \RuntimeException::class, 'Préfixe des tables illisible');
     aucuneCommande('pas de suppression', '/DROP TABLE|db clean/');
-    aucuneCommande('pas d\'import', '/db import/');
+    aucuneCommande('pas d\'import', '/^set -o pipefail/');
 });
 
 cas('transferDbImport : collations absentes, --fix-collations', static function (): void {
@@ -218,7 +219,7 @@ cas('transferDbImport : collations absentes, --fix-collations', static function 
     Shell::reinitialiser();
     baseDestinationPrete(array('utf8mb4_unicode_ci'), "utf8mb4_0900_ai_ci\n");
     transferDbImport($h, '/x.sql.gz');
-    verifie('réécriture dans le pipe, dump intact', Shell::appel('/db import/')['commande'] ?? null, "set -o pipefail; gunzip -c '/x.sql.gz' | sed -e 's/utf8mb4_0900_ai_ci/utf8mb4_unicode_ci/g' | wp db import - --skip-plugins --skip-themes");
+    verifie('réécriture dans le pipe, dump intact', Shell::appel('/^set -o pipefail/')['commande'] ?? null, "set -o pipefail; gunzip -c '/x.sql.gz' | sed -e 's/utf8mb4_0900_ai_ci/utf8mb4_unicode_ci/g' | wp db import - --skip-plugins --skip-themes");
     contient('avertissement', sortie(), 'Collation réécrite : utf8mb4_0900_ai_ci → utf8mb4_unicode_ci');
 
     Shell::reinitialiser();
@@ -226,7 +227,7 @@ cas('transferDbImport : collations absentes, --fix-collations', static function 
     Shell::quand('/core is-installed/', '+dep-installed');
     transferDbImport($h, '/x.sql.gz');
     aucuneCommande('collations du serveur illisibles : dump non scanné', '/grep -oiE/');
-    uneCommande('import quand même', '/db import/');
+    uneCommande('import quand même', '/^set -o pipefail.*db import/');
 });
 
 cas('transferDbImport : pipefail fait échouer un import sur un dump tronqué (exécution réelle)', static function (): void {
@@ -244,6 +245,111 @@ cas('transferDbImport : pipefail fait échouer un import sur un dump tronqué (e
     leve('gunzip en échec : exception malgré un « wp » qui réussit', static function () use ($dump): void {
         transferDbImport(null, $dump);
     }, \RuntimeException::class);
+});
+
+cas('transferDbBinaryModeUnsupported', static function (): void {
+    vrai('client MySQL 5.5', transferDbBinaryModeUnsupported("/usr/bin/mysql: unknown option '--binary-mode'\n"));
+    vrai('fichier d\'options', transferDbBinaryModeUnsupported("mysql: unknown variable 'binary_mode=1'"));
+    vrai('autre erreur', !transferDbBinaryModeUnsupported("ERROR 1045 (28000): Access denied\nbinary-mode"));
+});
+
+cas('transferDbImport : sonde d\'import réussie, import WP-CLI normal', static function (): void {
+    $h = hote('staging');
+    baseDestinationPrete(array('utf8mb4_unicode_ci'), "utf8mb4_unicode_ci\n");
+
+    transferDbImport($h, '/x.sql.gz');
+    $sonde = uneCommande('sonde', '/^if printf/');
+    verifie('depuis la release, comme l\'import', $sonde['cwd'] ?? null, '/srv/' . $h->getAlias() . '/current');
+    aucuneCommande('pas de repli', '/db query --skip-plugins --skip-themes( 2>&1|$)/');
+    verifie('import', Shell::appel('/^set -o pipefail/')['commande'] ?? null, "set -o pipefail; gunzip -c '/x.sql.gz' | wp db import - --skip-plugins --skip-themes");
+    absent('pas d\'annonce de repli', sortie(), 'binary-mode');
+});
+
+cas('transferDbImport : client mysql sans --binary-mode, repli sondé puis import par wp db query', static function (): void {
+    $h = hote('staging');
+    baseDestinationPrete(array('utf8mb4_unicode_ci'), "utf8mb4_unicode_ci\n");
+    Shell::quand('/^if printf .* db import - /', "/usr/bin/mysql: unknown option '--binary-mode'\n");
+
+    transferDbImport($h, '/x.sql.gz');
+    $commandes = Shell::commandes();
+    $rang = static function (string $motif) use ($commandes): int {
+        foreach ($commandes as $i => $c) {
+            if (preg_match($motif, $c) === 1) {
+                return $i;
+            }
+        }
+
+        return -1;
+    };
+    verifie('sonde du repli', $commandes[$rang('/^if printf .* db query /')] ?? null, "if printf 'SELECT 1;\\n' | wp db query --skip-plugins --skip-themes 2>&1; then echo '+dep-probe-ok'; fi");
+    vrai('sonde du repli avant la suppression', $rang('/^if printf .* db query /') >= 0 && $rang('/^if printf .* db query /') < $rang('/db clean/'));
+    verifie('import par wp db query, pipefail, réglages de wp db import en tête', Shell::appel('/^set -o pipefail/')['commande'] ?? null, "set -o pipefail; { printf 'SET unique_checks = 0; SET foreign_key_checks = 0;\\n'; gunzip -c '/x.sql.gz'; } | wp db query --skip-plugins --skip-themes");
+    vrai('suppression avant import', $rang('/db clean/') < $rang('/^set -o pipefail/'));
+    aucuneCommande('pas de wp db import après la sonde', '/^set -o pipefail.*db import/');
+    aucuneCommande('identifiants jamais dans une commande', '/password|MYSQL_PWD|DB_USER|--user|defaults-extra-file/i');
+    contient('repli annoncé', sortie(), 'ne connaît pas --binary-mode, que WP-CLI 3 ajoute à `wp db import` : import par `wp db query`.');
+    verifie('délai de l\'import', Shell::appel('/^set -o pipefail/')['timeout'] ?? null, 7200);
+});
+
+cas('transferDbImport : repli impossible, rien n\'est supprimé', static function (): void {
+    $h = hote('staging');
+    baseDestinationPrete(array('utf8mb4_unicode_ci'), "utf8mb4_unicode_ci\n");
+    Shell::quand('/^if printf .* db import - /', "/usr/bin/mysql: unknown option '--binary-mode'\n");
+    Shell::quand('/^if printf .* db query /', "ERROR 2002 (HY000): Can't connect\n");
+
+    $e = leve('échec avant toute suppression', static function () use ($h): void {
+        transferDbImport($h, '/x.sql.gz');
+    }, \RuntimeException::class, 'Import impossible sur « ' . $h->getAlias() . ' » : rien n\'a été supprimé.');
+    $message = $e !== null ? $e->getMessage() : '';
+    contient('cause', $message, 'Le client mysql ne connaît pas --binary-mode, que WP-CLI 3 ajoute toujours');
+    contient('sortie du repli', $message, "ERROR 2002 (HY000): Can't connect");
+    contient('commande', $message, 'Commande : wp db import - --skip-plugins --skip-themes');
+    aucuneCommande('pas de suppression', '/db clean|DROP TABLE|is-installed/');
+    aucuneCommande('pas d\'import', '/^set -o pipefail/');
+});
+
+cas('transferDbImport : sonde en échec pour une autre cause, ni repli ni suppression', static function (): void {
+    $h = hote('staging');
+    baseDestinationPrete(array('utf8mb4_unicode_ci'), "utf8mb4_unicode_ci\n");
+    Shell::quand('/^if printf .* db import - /', "ERROR 1045 (28000): Access denied for user\n");
+
+    $e = leve('échec explicite', static function () use ($h): void {
+        transferDbImport($h, '/x.sql.gz');
+    }, \RuntimeException::class, 'L\'import de test a échoué sur « ' . $h->getAlias() . ' » : rien n\'a été supprimé.');
+    contient('sortie du client', $e !== null ? $e->getMessage() : '', 'ERROR 1045 (28000): Access denied for user');
+    aucuneCommande('pas de repli', '/db query --skip-plugins --skip-themes 2>&1/');
+    aucuneCommande('pas de suppression', '/db clean|DROP TABLE/');
+
+    Shell::reinitialiser();
+    baseDestinationPrete(array('utf8mb4_unicode_ci'), "utf8mb4_unicode_ci\n");
+    Shell::quand('/^if printf .* db import - /', new \RuntimeException('ssh: connexion perdue'));
+    leve('commande en échec : même refus', static function () use ($h): void {
+        transferDbImport($h, '/x.sql.gz');
+    }, \RuntimeException::class, 'ssh: connexion perdue');
+    aucuneCommande('toujours rien de supprimé', '/db clean|DROP TABLE/');
+});
+
+cas('transferDbImport : repli par wp db query (exécution réelle)', static function (): void {
+    Shell::$reel = true;
+    $dossier = dossierTemporaire();
+    // Faux WP-CLI : `db import` échoue comme avec un client mysql 5.5, `db query` garde son entrée.
+    file_put_contents("$dossier/wp.sh", "case \"\$2\" in\n"
+        . "  import) echo \"/usr/bin/mysql: unknown option '--binary-mode'\" >&2; exit 2 ;;\n"
+        . "  query) cat >> '$dossier/recu.sql' ;;\n"
+        . "esac\n");
+    Suite::$courant->set('bin/wp_local', "sh '$dossier/wp.sh'");
+    $reel = static function (array $appel): string {
+        return Shell::bash($appel['commande'], $appel['cwd']);
+    };
+    Shell::quand('/^if printf/', $reel);
+    Shell::quand('/^set -o pipefail/', $reel);
+    Shell::quand('/cmd-dump/', '1');
+    Shell::quand('/SHOW COLLATION/', '');
+    Shell::quand('/core is-installed/', '+dep-installed');
+    Shell::quand('/db clean/', '');
+
+    transferDbImport(null, baseDump("INSERT INTO t VALUES (1);\n"));
+    verifie('sonde, puis réglages et dump reçus par wp db query', file_get_contents("$dossier/recu.sql"), "SELECT 1;\nSET unique_checks = 0; SET foreign_key_checks = 0;\nINSERT INTO t VALUES (1);\n");
 });
 
 cas('transferDbExport : WordPress inutilisable, puis export, compression', static function (): void {
