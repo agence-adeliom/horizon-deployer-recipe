@@ -173,7 +173,7 @@ cas('transferMinimalRsyncOptions : filtres et plafond', static function (): void
 /** Bilan de la simulation rsync renvoyé par transferRsyncPreview(). */
 function uploadsSimulation(int $fichiers): void
 {
-    Shell::quand('/--dry-run/', "   → $fichiers fichier(s) à transférer, 0 à supprimer à la destination.", 'local');
+    Shell::quand('/--dry-run/', "   → $fichiers fichier(s) à transférer, 0 à supprimer à la destination.\n   → 4404019 octet(s) à transférer.", 'local');
 }
 
 /** Commandes rsync réelles (hors simulation), dans l'ordre. */
@@ -202,7 +202,9 @@ cas('transferPullMinimal : simulation, confirmation, rsync filtré', static func
     contient('plafond', $rsyncs[0] ?? '', "'--max-size=1M'");
     contient('contenu du dossier distant vers le dossier local', $rsyncs[0] ?? '', "'deploy@" . $h->getAlias() . ".exemple.test:/srv/p/shared/uploads/' " . escapeshellarg("$racine/web/app/uploads/"));
     aucuneCommande('aucune suppression', '/--delete/');
-    contient('question', $sortie, 'Écrire 3 fichier(s) dans ./web/app/uploads ?');
+    contient('simulation avec --stats', Shell::appel('/--dry-run/')['commande'] ?? '', "'--stats'");
+    contient('volume annoncé', $sortie, 'Volume à télécharger : 4,2 Mo');
+    contient('question', $sortie, 'Écrire 3 fichier(s) (4,2 Mo) dans ./web/app/uploads ?');
     contient('plafond annoncé', $sortie, 'Plafond : 1M par fichier');
     contient('sans favicon, pas d\'échec', $sortie, 'Aucun favicon défini');
 });
@@ -300,4 +302,5 @@ cas('transferPullMinimal : exécution réelle', static function (): void {
     }
 
     verifie('seule la petite image est copiée', $copies, array('2024/05/photo.jpg'));
+    contient('volume réel annoncé', sortie(), 'Volume à télécharger : 10 Ko');
 });

@@ -115,6 +115,33 @@ cas('transferRsyncPreview : script de simulation (set -e, pipefail, paliers)', s
     }, \RuntimeException::class, 'Impossible de lire le bilan');
 });
 
+cas('transferRsyncPreview --stats : volume à transférer lu dans le bilan de rsync', static function (): void {
+    list($prod, $staging) = rsyncMemeServeur();
+    $capture = null;
+    Shell::quand('/--dry-run/', rsyncSimule(
+        "printf '%s\\n' '>f+++++++++ a.jpg' '' 'Number of files: 2' 'Total transferred file size: 1,234,567 bytes' 'Total bytes sent: 99'",
+        $capture
+    ));
+
+    verifie('volume lu, séparateurs retirés', transferRsyncPreview($prod, '/p/', $staging, '/s/', array('--stats')), array('transfer' => 1, 'delete' => 0, 'bytes' => 1234567));
+    contient('volume affiché', (string) $capture, '1234567 octet(s)');
+
+    Shell::reinitialiser();
+    Shell::quand('/--dry-run/', rsyncSimule("printf '%s\\n' '>f+++++++++ a.jpg'"));
+    verifie('--stats sans bilan lisible : volume inconnu', transferRsyncPreview($prod, '/p/', $staging, '/s/', array('--stats')), array('transfer' => 1, 'delete' => 0, 'bytes' => null));
+
+    Shell::reinitialiser();
+    Shell::quand('/--dry-run/', rsyncSimule("printf '%s\\n' '>f+++++++++ a.jpg' 'Total transferred file size: 5 bytes'"));
+    verifie('sans --stats : clé absente', transferRsyncPreview($prod, '/p/', $staging, '/s/'), array('transfer' => 1, 'delete' => 0));
+});
+
+cas('transferHumanBytes : tailles lisibles', static function (): void {
+    verifie('octets', transferHumanBytes(512), '512 o');
+    verifie('Ko entiers', transferHumanBytes(10240), '10 Ko');
+    verifie('Mo décimaux', transferHumanBytes(4404019), '4,2 Mo');
+    verifie('Go', transferHumanBytes(3 * 1024 * 1024 * 1024), '3 Go');
+});
+
 cas('transferRsyncPreview : comptage réel des lignes -ii (envoi, réception, suppression)', static function (): void {
     list($prod, $staging) = rsyncMemeServeur();
     $capture = null;

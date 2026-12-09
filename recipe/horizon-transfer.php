@@ -780,7 +780,13 @@ function transferRsyncCommand(?Host $from, string $fromPath, ?Host $to, string $
  * pas le contenu. Un fichier modifié à taille et date identiques serait donc
  * ignoré — d'où l'option --checksum pour comparer sur le contenu.
  *
- * @return array{transfer: int, delete: int}
+ * Avec --stats parmi les options, le bilan de rsync donne aussi le volume à transférer
+ * (« Total transferred file size »), lu dans la même passe : sur un gros arbre
+ * distant, une seconde simulation doublerait le temps de listage. La clé « bytes »
+ * n'existe qu'avec --stats, et vaut null si ce bilan est illisible (rsync qui ne
+ * l'émet pas).
+ *
+ * @return array{transfer: int, delete: int, bytes?: ?int}
  */
 function transferRsyncPreview(
     ?Host $from,
@@ -824,6 +830,7 @@ function transferRsyncPreview(
                 case $dep_line in
                     '<'*|'>'*) dep_t=$((dep_t + 1)) ;;
                     '*deleting'*) dep_d=$((dep_d + 1)) ;;
+                    'Total transferred file size:'*) dep_s=$(printf '%s' "$dep_line" | tr -cd '0-9') ;;
                 esac
                 if [ "$dep_n" -ge "$dep_next" ]; then
                     dep_next=$((dep_n + :STEP:))
@@ -831,6 +838,9 @@ function transferRsyncPreview(
                 fi
             done
             printf '   → %d fichier(s) à transférer, %d à supprimer à la destination.\n' "$dep_t" "$dep_d"
+            if [ -n "${dep_s:-}" ]; then
+                printf '   → %s octet(s) à transférer.\n' "$dep_s"
+            fi
         }
         SH,
         [
@@ -847,10 +857,35 @@ function transferRsyncPreview(
         throw new \RuntimeException('Impossible de lire le bilan de la simulation rsync.');
     }
 
-    return [
+    $result = [
         'transfer' => (int) $matches[1],
         'delete' => (int) $matches[2],
     ];
+
+    if (in_array('--stats', $extraOptions, true)) {
+        $result['bytes'] = preg_match('/(\d+) octet\(s\) à transférer\./', $output, $bytes) ? (int) $bytes[1] : null;
+    }
+
+    return $result;
+}
+
+/**
+ * Taille lisible, en unités binaires et notation française : 512 o, 10 Ko, 4,2 Mo.
+ */
+function transferHumanBytes(int $bytes): string
+{
+    $units = ['o', 'Ko', 'Mo', 'Go', 'To'];
+    $value = (float) $bytes;
+    $unit = 0;
+
+    while ($value >= 1024 && $unit < count($units) - 1) {
+        $value /= 1024;
+        $unit++;
+    }
+
+    $number = $unit === 0 ? (string) $bytes : number_format($value, 1, ',', ' ');
+
+    return preg_replace('/,0$/', '', $number) . ' ' . $units[$unit];
 }
 
 function transferRsync(?Host $from, string $fromPath, ?Host $to, string $toPath, array $extraOptions = []): void
@@ -2677,7 +2712,10 @@ function transferPullMinimal(Host $from, string $remoteUploads, string $uploads)
     runLocally('mkdir -p ' . escapeshellarg($localUploads));
 
     info('🔍 Simulation (aucune écriture)...');
-    $preview = transferRsyncPreview($from, $source, null, $localUploads . '/', $options);
+    $preview = transferRsyncPreview($from, $source, null, $localUploads . '/', array_merge($options, ['--stats']));
+    // Volume de ce qui sera réellement téléchargé : exclusions, plafond et fichiers déjà
+    // présents en local sont décomptés par rsync lui-même.
+    $volume = isset($preview['bytes']) ? transferHumanBytes($preview['bytes']) : null;
 
     if ($preview['transfer'] === 0) {
         info('✅ Rien à faire : la copie locale contient déjà ces fichiers.');
@@ -2686,7 +2724,16 @@ function transferPullMinimal(Host $from, string $remoteUploads, string $uploads)
         return;
     }
 
-    if (!transferConfirm(sprintf('Écrire %d fichier(s) dans ./%s ?', $preview['transfer'], $uploads), false)) {
+    if ($volume !== null) {
+        info(sprintf('   Volume à télécharger : <comment>%s</comment>', $volume));
+    }
+
+    if (!transferConfirm(sprintf(
+        'Écrire %d fichier(s)%s dans ./%s ?',
+        $preview['transfer'],
+        $volume !== null ? ' (' . $volume . ')' : '',
+        $uploads,
+    ), false)) {
         info('   Rien n\'a été écrit.');
 
         return;
