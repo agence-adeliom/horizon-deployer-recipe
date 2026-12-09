@@ -11,6 +11,7 @@
 |
 |   dep db:pull       <hôte>                  distant → local
 |   dep uploads:pull  <hôte>                  distant → local
+|                     [--favicon-only|--minimal]
 |   dep db:push       <hôte> --from=X         local|distant → distant
 |   dep uploads:push  <hôte> --from=X         local|distant → distant
 |
@@ -56,7 +57,7 @@ use Symfony\Component\Console\Output\OutputInterface;
 // donc la redéclaration est fatale avant même qu'un `if (defined(...)) return;`
 // n'ait pu s'exécuter. La constante ci-dessous sert donc de marqueur de version,
 // utile pour tester la présence du recipe depuis un deploy.php.
-define('HORIZON_TRANSFER_RECIPE', '1.11.1');
+define('HORIZON_TRANSFER_RECIPE', '1.12.0');
 
 /*
 |--------------------------------------------------------------------------

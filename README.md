@@ -96,7 +96,7 @@ Ajoutez à votre `.gitignore` :
 | Tâche | Sens | Effet |
 |---|---|---|
 | `dep db:pull <hôte>` | distant → local | Dump `.sql.gz` à la racine du projet, puis propose l'import local et la réécriture d'URLs. Propose de réutiliser un dump récent au lieu d'en refaire un |
-| `dep uploads:pull <hôte>` | distant → local | Archive `.tar.gz` à la racine du projet, puis propose l'extraction. `--favicon-only` ne récupère que le favicon. Propose de réutiliser une archive récente |
+| `dep uploads:pull <hôte>` | distant → local | Archive `.tar.gz` à la racine du projet, puis propose l'extraction. `--favicon-only` ne récupère que le favicon, `--minimal` l'essentiel des uploads sans les fichiers lourds. Propose de réutiliser une archive récente |
 | `dep db:push <hôte> --from=X` | local\|distant → distant | Sauvegarde la destination, importe, puis propose la réécriture d'URLs |
 | `dep uploads:push <hôte> --from=X` | local\|distant → distant | Synchronise, au choix en fusion ou en miroir |
 | `dep wp:update-db <hôte>` | — | Met à jour le schéma de base si le cœur déployé l'exige. Accrochée à `deploy:success`, donc lancée d'elle-même en fin de déploiement |
@@ -117,6 +117,9 @@ dep uploads:pull production
 
 # Juste le favicon, pour que les onglets du navigateur ressemblent au site
 dep uploads:pull production --favicon-only
+
+# L'essentiel des uploads, sans Gravity Forms, vidéos ni fichiers de plus de 1 Mo
+dep uploads:pull production --minimal
 
 # Rafraîchir la préproduction depuis la production
 dep db:push staging --from=production
@@ -938,6 +941,56 @@ même fichier d'un site à l'autre : avec une base importée de `production` et 
 `uploads:pull staging --favicon-only`, le fichier attendu n'existe pas à la destination.
 Le cas est détecté et signalé plutôt qu'annoncé comme un succès.
 
+## Récupérer l'essentiel des uploads
+
+Pour travailler en local sur un site dont les uploads pèsent plusieurs Go, `--minimal`
+rapatrie ce qui sert à afficher le site et laisse de côté ce qui pèse sans servir :
+
+```bash
+dep uploads:pull production --minimal
+```
+
+Sont écartés par défaut :
+
+- Les dossiers `gravity_forms/` (pièces jointes des formulaires), `ShortpixelBackups/` et
+  `backup/` (sauvegardes des optimiseurs d'images), `wc-logs/`, `woocommerce_uploads/`,
+  `wpforms/`, `elementor/css/` et `et-cache/`, pris à la racine des uploads.
+- Les vidéos et les archives (`mp4`, `mov`, `m4v`, `webm`, `avi`, `zip`, `rar`, `7z`,
+  `tar.gz`), quelle que soit leur taille.
+- Tout fichier de plus de 1 Mo.
+
+Le plafond vaut fichier par fichier : un original de 6 Mo est écarté, mais ses miniatures
+sont copiées. Le site s'affiche donc presque partout, sauf là où le thème appelle la taille
+`full` d'une grosse image.
+
+Le favicon est toujours copié, original et déclinaisons, même si un réglage l'exclut.
+C'est la même étape que `--favicon-only`, lancée après la copie, sans seconde question.
+
+Une simulation annonce le nombre de fichiers et le volume réellement téléchargé avant de
+demander confirmation :
+
+```
+📦 Mode minimal. Plafond : 1M par fichier
+🔍 Simulation (aucune écriture)...
+   → 1 284 fichier(s) à transférer, 0 à supprimer à la destination.
+   Volume à télécharger : 412,7 Mo
+Écrire 1284 fichier(s) (412,7 Mo) dans ./web/app/uploads ? [y/N]
+```
+
+La copie passe par `rsync`, sans archive : rien n'est écrit sur le serveur, et relancer
+la commande ne télécharge que les nouveaux fichiers. Rien n'est jamais supprimé en local.
+Avec `-n`, seule la simulation s'affiche.
+
+Les deux réglages se surchargent dans `deploy.php`, après le `require_once` :
+
+```php
+// Plafond plus large, ou '' pour aucun
+set('uploads_pull_minimal_max_size', '2M');
+
+// Ajouter un motif aux exclusions par défaut
+set('uploads_pull_minimal_exclude', array_merge(get('uploads_pull_minimal_exclude'), ['*.psd']));
+```
+
 ## Pourquoi « WordPress est inutilisable » ?
 
 Avant tout export, le recipe vérifie que WP-CLI parvient à charger WordPress. En cas
@@ -1006,13 +1059,15 @@ Surchargeable depuis `deploy.php` ou l'inventaire, **après** le `require_once`.
 | `http_auth_proxy_ips` | `[]` | Adresses ou réseaux du reverse proxy placé devant Apache, tels qu'Apache les voit dans `REMOTE_ADDR`. Les IP autorisées sont alors comparées au dernier élément de `X-Forwarded-For` |
 | `transfer_update_db` | `true` | Accroche `wp:update-db` à `deploy:success`. À `false`, la tâche ne fait rien, même lancée à la main |
 | `transfer_wp_php_args` | `-d 'error_reporting=E_ALL & ~E_DEPRECATED & ~E_USER_DEPRECATED'` | Options PHP du `wp-cli.phar` installé par le recipe : masque par défaut les notices de dépréciation qu'une bibliothèque ancienne émet à chaque appel WP-CLI sous PHP 8+. `''` pour garder la configuration PHP du serveur. Sans effet quand `wp` est trouvé dans le PATH |
+| `uploads_pull_minimal_max_size` | `1M` | Plafond de taille par fichier de `uploads:pull --minimal`, au format de `rsync --max-size` (`500K`, `1M`, `1.5M`). `''` pour aucun plafond |
+| `uploads_pull_minimal_exclude` | dossiers de Gravity Forms, des optimiseurs d'images, de WooCommerce, de WPForms et des caches de constructeurs, vidéos et archives | Motifs `rsync --exclude` écartés par `uploads:pull --minimal`. Un `/` initial ancre le motif à la racine des uploads. Le favicon est copié même s'il correspond |
 | `transfer_search_replace_skip_tables` | `*_wf*` | Tables exclues du search-replace (jokers acceptés) |
 | `bin/wp_local` | premier `wp` du PATH connaissant `wp db` | WP-CLI local. Un projet qui requiert `wp-cli/wp-cli` (le framework seul, sans les commandes) obtient un proxy dans `vendor/bin` prioritaire dans le PATH : il est écarté au profit d'un phar complet |
 | `bin/wp` | phar téléchargé à la demande | WP-CLI distant |
 | `transfer_local_prefix` | `ddev exec ` | Préfixe des commandes suggérées, tapées depuis l'hôte. `ddev exec` accepte un chemin absolu de binaire, ce que `ddev` refuse |
 
 Options de ligne de commande : `--from`, `--to`, `--strategy=merge|mirror`, `--checksum`, `--precise`,
-`--favicon-only`, `--fix-collations`.
+`--favicon-only`, `--minimal`, `--fix-collations`.
 
 Exemple d'inventaire retirant la protection d'un hôte de recette :
 

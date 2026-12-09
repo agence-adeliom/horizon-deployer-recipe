@@ -41,7 +41,7 @@ Deux suites complémentaires :
 | `transferRsyncRunHost` | `rsync` | | `40-uploads-push` (même serveur), `41` (transit local) |
 | `transferRsyncLineBuffered` | `rsync` | `rsync --help` d'un serveur réel | `40-uploads-push` (rsync 3.2 réel) |
 | `transferRsyncCommand` | `rsync` | Options `-e` interprétées par rsync et ssh | `10`, `20`, `30`, `40` (vrai ssh `-e`) , `41` (deux serveurs, en deux rsync) |
-| `transferRsyncPreview` | `rsync` (rsync 3 réel en local) | Sens `<` d'un vrai push vers un serveur | `40-uploads-push` (comptes exacts, push `<`, `--checksum`, miroir), `41` (simulation depuis la copie locale) |
+| `transferRsyncPreview` | `rsync` (rsync 3 réel en local ; volume lu avec `--stats`) | Sens `<` d'un vrai push vers un serveur | `40-uploads-push` (comptes exacts, push `<`, `--checksum`, miroir), `41` (simulation depuis la copie locale) |
 | `transferRsync` | `rsync` (rsync 3 réel en local) | Progression au travers de SSH | `10`, `20`, `30`, `40` (fichiers réellement transférés) |
 | `transferStateFile` | `etat` | | Tous (`transfer-state.json` absent en fin de tâche) |
 | `transferReadState` | `etat` | | `30-db-push` (nettoyage après échec) |
@@ -82,6 +82,9 @@ Deux suites complémentaires :
 | `transferDbImport` | `base` (pipefail réel) | `wp db clean` et import réels, `--fix-collations` sur un vrai dump MySQL 8 | `10`, `30`, `70` (refus sans rien supprimer, `--fix-collations`) |
 | `transferFaviconFiles` | `uploads` | Métadonnées réelles | `20-uploads-pull` |
 | `transferPullFavicon` | `uploads` | rsync réel depuis le serveur | `20-uploads-pull` (base locale, repli distant, fichier absent, refus) |
+| `transferMinimalRsyncOptions` | `uploads` | | Non couvert |
+| `transferPullMinimal` | `uploads` (rsync 3 réel en local : exclusions, plafond, volume annoncé) | rsync réel depuis le serveur, au travers de SSH | Non couvert |
+| `transferHumanBytes` | `rsync` | | Indirect |
 | `transferUploadsPath` | `uploads` (liens réels en local) | `readlink -f` absent (repli `pwd -P`) | `20`, `40` (liens `current` et `shared` réels ; pas le repli `pwd -P`) |
 | `transferFile` | `rsync` | Deux serveurs distincts | `30-db-push` (même serveur, serveurs distincts) |
 | `transferDbSchemaVersions` | `wp-cli` | `wp eval` réel | `50-deploy` |
@@ -133,7 +136,7 @@ Deux suites complémentaires :
 | Élément | Unitaire | Reste à l'intégration | Intégration |
 |---|---|---|---|
 | `db:pull` | `taches` (hôte `localhost()`) | SSH, WP-CLI et base réels | `10-db-pull`, `70-collations` |
-| `uploads:pull` (et `--favicon-only`) | `taches` (hôte `localhost()`) | Idem, extraction réelle | `20-uploads-pull` |
+| `uploads:pull` (et `--favicon-only`, `--minimal`) | `taches` (hôte `localhost()`) | Idem, extraction réelle | `20-uploads-pull` |
 | `db:push` | `taches` (hôte `localhost()`) | Deux serveurs distincts, base réelle | `30-db-push`, `80-multisite`, `31` (forme documentée) |
 | `uploads:push` | `taches` (rsync réel vers un hôte `localhost()`) | Deux serveurs distincts (transit local) | `40-uploads-push`, `41` (deux serveurs distincts) |
 | `transfer:cleanup` | `etat` (suppression réelle en local) | | `10`, `20`, `30`, `40` (après succès et après échec) |
@@ -148,7 +151,7 @@ Deux suites complémentaires :
 | `deploy:http-auth` | `http-auth` (fichiers réels en local ; avertissement de double authentification lu dans la release déployée, détection en échec) | Avant `deploy:symlink` d'un vrai déploiement, `.htaccess` versionné ou partagé | Non couvert (pas encore de scénario `90-http-auth`) |
 | `http_auth`, `http_auth_user`, `http_auth_realm`, `http_auth_htaccess`, `http_auth_htpasswd`, `http_auth_bcrypt_cost`, `http_auth_except_paths`, `http_auth_allow_ips` | `http-auth` (défauts, surcharges par hôte) | | Non couvert (pas encore de scénario `90-http-auth`) |
 | Points d'accroche et `fail()` | `declarations` | Ordre d'exécution réel dans `dep deploy` | `60-roles` (ordre réel dans `dep deploy`), `30` (`fail()`) |
-| Options, défauts, marqueur de version | `declarations` | | Indirect (`--strategy`, `--checksum`, `--fix-collations`, `--favicon-only`, `--from`, `--to`) |
+| Options, défauts, marqueur de version | `declarations` | | Indirect (`--strategy`, `--checksum`, `--fix-collations`, `--favicon-only`, `--from`, `--to` ; `--minimal` non couvert) |
 | `bin/wp_local`, `bin/wp` | `wp-cli` | Téléchargement réel du phar | Tous (WP-CLI dans le PATH ; pas de téléchargement du phar) |
 | `transfer_protected`, `transfer_local_tmp_dir` | `environnements`, `declarations` | | `30`, `40`, `61` |
 | `build_check_paths`, `roles_check_file` | `build-check`, `roles` | | `50-deploy`, `60-roles` (valeurs par défaut) |
