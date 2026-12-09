@@ -787,6 +787,10 @@ function transferRsyncCommand(?Host $from, string $fromPath, ?Host $to, string $
  * n'existe qu'avec --stats, et vaut null si ce bilan est illisible (rsync qui ne
  * l'émet pas).
  *
+ * $showProgress à faux : rien n'est affiché en direct (ni paliers, ni bilan brut),
+ * l'appelant présente lui-même le résultat. uploads:pull --minimal s'en sert pour
+ * n'afficher qu'une ligne.
+ *
  * @return array{transfer: int, delete: int, bytes?: ?int}
  */
 function transferRsyncPreview(
@@ -795,7 +799,8 @@ function transferRsyncPreview(
     ?Host $to,
     string $toPath,
     array $extraOptions = [],
-    int $totalFiles = 0
+    int $totalFiles = 0,
+    bool $showProgress = true
 ): array {
     // -ii (double) et non -i : avec -i simple, rsync n'émet AUCUNE ligne pour les
     // fichiers inchangés, il n'y aurait donc rien à compter pour jauger l'avancement.
@@ -815,6 +820,31 @@ function transferRsyncPreview(
     $step = $totalFiles > 0 ? max(1, (int) floor($totalFiles / 10)) : 500;
     $suffix = $totalFiles > 0 ? sprintf(' sur ~%d', $totalFiles) : '';
 
+    // Deployer relaie la sortie ligne par ligne : une ligne ne se réécrit pas en place.
+    // Sans progression affichée, le compteur va donc directement au terminal, sur une
+    // ligne qui se met à jour puis s'efface. Sans terminal (CI, ssh sans -t), il ne
+    // s'affiche pas, et l'échec d'ouverture est testé dans un `if` pour ne pas
+    // déclencher `set -e`. Les deux premières colonnes restent au spinner de Deployer.
+    $progress = $showProgress
+        ? <<<'SH'
+                if [ "$dep_n" -ge "$dep_next" ]; then
+                    dep_next=$((dep_n + :STEP:))
+                    printf '   … %d fichiers analysés:SUFFIX:\n' "$dep_n"
+                fi
+        SH
+        : <<<'SH'
+                if [ -n "$dep_tty" ] && [ $((dep_n % 50)) -eq 0 ]; then
+                    printf '\r      … %d fichiers analysés' "$dep_n" >&3
+                fi
+        SH;
+    $ttyOpen = $showProgress ? '' : <<<'SH'
+            dep_tty=
+            if { exec 3>/dev/tty; } 2>/dev/null; then dep_tty=1; fi
+        SH;
+    $ttyClose = $showProgress ? '' : <<<'SH'
+            if [ -n "$dep_tty" ]; then printf '\r\033[K' >&3; exec 3>&-; fi
+        SH;
+
     // `set -e` est indispensable : sans lui, un rsync en échec renverrait
     // silencieusement « 0 fichier à transférer ».
     $script = strtr(
@@ -825,7 +855,9 @@ function transferRsyncPreview(
             dep_n=0
             dep_t=0
             dep_d=0
+            dep_s=
             dep_next=:STEP:
+        :TTY_OPEN:
             while IFS= read -r dep_line; do
                 dep_n=$((dep_n + 1))
                 case $dep_line in
@@ -833,11 +865,9 @@ function transferRsyncPreview(
                     '*deleting'*) dep_d=$((dep_d + 1)) ;;
                     'Total transferred file size:'*) dep_s=$(printf '%s' "$dep_line" | tr -cd '0-9') ;;
                 esac
-                if [ "$dep_n" -ge "$dep_next" ]; then
-                    dep_next=$((dep_n + :STEP:))
-                    printf '   … %d fichiers analysés:SUFFIX:\n' "$dep_n"
-                fi
+        :PROGRESS:
             done
+        :TTY_CLOSE:
             printf '   → %d fichier(s) à transférer, %d à supprimer à la destination.\n' "$dep_t" "$dep_d"
             if [ -n "${dep_s:-}" ]; then
                 printf '   → %s octet(s) à transférer.\n' "$dep_s"
@@ -845,13 +875,18 @@ function transferRsyncPreview(
         }
         SH,
         [
-            ':RSYNC:' => $command,
-            ':STEP:' => (string) $step,
-            ':SUFFIX:' => $suffix,
+            ':TTY_OPEN:' => $ttyOpen,
+            ':PROGRESS:' => $progress,
+            ':TTY_CLOSE:' => $ttyClose,
         ],
     );
+    $script = strtr($script, [
+        ':RSYNC:' => $command,
+        ':STEP:' => (string) $step,
+        ':SUFFIX:' => $suffix,
+    ]);
 
-    $output = transferRun($runOn, $script, ['timeout' => 14400, 'real_time_output' => true]);
+    $output = transferRun($runOn, $script, ['timeout' => 14400, 'real_time_output' => $showProgress]);
 
     // La dernière ligne porte le bilan, et sert à la fois d'affichage et de résultat.
     if (!preg_match('/(\d+) fichier\(s\) à transférer, (\d+) à supprimer/', $output, $matches)) {
@@ -2711,8 +2746,8 @@ function transferPullMinimal(Host $from, string $remoteUploads, string $uploads)
     $source = rtrim($remoteUploads, '/') . '/';
     $localUploads = rtrim(transferProjectRoot() . '/' . $uploads, '/');
 
-    info('🔍 Simulation (aucune écriture)...');
-    $preview = transferRsyncPreview($from, $source, null, $localUploads . '/', array_merge($options, ['--stats']));
+    info('🔍 Simulation (aucune écriture ; jusqu\'à une minute sur un gros site)...');
+    $preview = transferRsyncPreview($from, $source, null, $localUploads . '/', array_merge($options, ['--stats']), 0, false);
     // Volume de ce qui sera réellement téléchargé : exclusions, plafond et fichiers déjà
     // présents en local sont décomptés par rsync lui-même.
     $volume = isset($preview['bytes']) ? transferHumanBytes($preview['bytes']) : null;
@@ -2724,9 +2759,11 @@ function transferPullMinimal(Host $from, string $remoteUploads, string $uploads)
         return;
     }
 
-    if ($volume !== null) {
-        info(sprintf('   Volume à télécharger : <comment>%s</comment>', $volume));
-    }
+    info(sprintf(
+        '   → <comment>%d</comment> fichier(s) à télécharger%s',
+        $preview['transfer'],
+        $volume !== null ? ', <comment>' . $volume . '</comment>' : '',
+    ));
 
     if (!transferConfirm(sprintf(
         'Écrire %d fichier(s)%s dans ./%s ?',

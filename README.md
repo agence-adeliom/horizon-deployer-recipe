@@ -967,15 +967,14 @@ Le favicon est toujours copié, original et déclinaisons, même si un réglage 
 C'est la même étape que `--favicon-only`, lancée après la copie, sans seconde question.
 
 Une simulation annonce le nombre de fichiers et le volume réellement téléchargé avant de
-demander confirmation :
+demander confirmation. Pendant qu'elle parcourt les uploads distants, un compteur de
+fichiers analysés se met à jour sur une seule ligne, puis s'efface :
 
 ```
 📦 Mode minimal. Plafond : 1M par fichier
    Exclus : /gravity_forms/ /ShortpixelBackups/ /backup/ … *.7z *.tar.gz
-🔍 Simulation (aucune écriture)...
-   → 1284 fichier(s) à transférer, 0 à supprimer à la destination.
-   → 432758374 octet(s) à transférer.
-   Volume à télécharger : 412,7 Mo
+🔍 Simulation (aucune écriture ; jusqu'à une minute sur un gros site)...
+   → 1284 fichier(s) à télécharger, 412,7 Mo
 Écrire 1284 fichier(s) (412,7 Mo) dans ./web/app/uploads ? [y/N]
 ```
 

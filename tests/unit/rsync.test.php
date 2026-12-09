@@ -101,6 +101,16 @@ cas('transferRsyncPreview : script de simulation (set -e, pipefail, paliers)', s
     contient('« < » (envoi) compté comme « > » (réception)', $script, "'<'*|'>'*) dep_t=");
     verifie('exécuté sur le serveur commun', $appel['env'] ?? null, $prod->getAlias());
     verifie('délai', $appel['timeout'] ?? null, 14400);
+    vrai('progression affichée par défaut', ($appel['temps_reel'] ?? false) === true);
+
+    Shell::reinitialiser();
+    Shell::quand('/--dry-run/', "   → 3 fichier(s) à transférer, 1 à supprimer à la destination.\n");
+    transferRsyncPreview($prod, '/srv/p/', $staging, '/srv/s/', array(), 0, false);
+    $appel = Shell::appel('/--dry-run/');
+    vrai('sans progression : rien en direct', ($appel['temps_reel'] ?? true) === false);
+    contient('compteur sur le terminal', $appel['commande'] ?? '', '>&3');
+    contient('terminal ouvert sans échec possible', $appel['commande'] ?? '', 'if { exec 3>/dev/tty; } 2>/dev/null; then');
+    absent('pas de paliers en lignes', $appel['commande'] ?? '', "printf '   … %d fichiers analysés");
 
     Shell::reinitialiser();
     Shell::quand('/--dry-run/', "   → 0 fichier(s) à transférer, 0 à supprimer à la destination.\n");
@@ -140,6 +150,13 @@ cas('transferHumanBytes : tailles lisibles', static function (): void {
     verifie('Ko entiers', transferHumanBytes(10240), '10 Ko');
     verifie('Mo décimaux', transferHumanBytes(4404019), '4,2 Mo');
     verifie('Go', transferHumanBytes(3 * 1024 * 1024 * 1024), '3 Go');
+});
+
+cas('transferRsyncPreview sans progression : bilan lu, même sans terminal (exécution réelle)', static function (): void {
+    list($prod, $staging) = rsyncMemeServeur();
+    Shell::quand('/--dry-run/', rsyncSimule("printf '%s\\n' '>f+++++++++ a.jpg' '.f          b.jpg'"));
+
+    verifie('bilan', transferRsyncPreview($prod, '/p/', $staging, '/s/', array(), 0, false), array('transfer' => 1, 'delete' => 0));
 });
 
 cas('transferRsyncPreview : comptage réel des lignes -ii (envoi, réception, suppression)', static function (): void {
