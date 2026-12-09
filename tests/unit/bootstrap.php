@@ -72,6 +72,11 @@ final class Shell
     /** @var array<int, array{motif: string, reponse: mixed, env: ?string}> */
     public static $regles = [];
 
+    /** @var array<string, string> réponses par défaut, consultées après les règles du cas */
+    public static $defauts = [
+        "/^if printf 'SELECT 1;\\\\n' \\| .* db (import -|query) --skip-plugins --skip-themes 2>&1; then echo '\\+dep-probe-ok'; fi$/" => "+dep-probe-ok\n",
+    ];
+
     /** Exécute réellement les commandes sans règle (dossiers temporaires seulement). */
     public static $reel = false;
 
@@ -137,6 +142,14 @@ final class Shell
                 }
 
                 return is_callable($reponse) && !is_string($reponse) ? (string) $reponse($appel) : (string) $reponse;
+            }
+        }
+
+        // Réponses par défaut, après celles du cas : la sonde d'import (transferDbImportProbe)
+        // réussit, sauf si le cas pose sa propre règle.
+        foreach (self::$defauts as $motif => $reponse) {
+            if (preg_match($motif, $commande) === 1) {
+                return $reponse;
             }
         }
 

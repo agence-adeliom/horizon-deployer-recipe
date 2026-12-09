@@ -56,7 +56,8 @@ cas('bin/wp_local : premier candidat valide sans avertissement, repli sur « wp 
 });
 
 cas('bin/wp : phar du recipe, wp du serveur, sinon téléchargement en curl -fsS', static function (): void {
-    $config = array('_brut' => true, 'bin/php' => '/usr/bin/php8.3');
+    // Sans préférence pour le WP-CLI du projet : le binaire du serveur, tel quel.
+    $config = array('_brut' => true, 'bin/php' => '/usr/bin/php8.3', 'transfer_wp_prefer_project' => false);
 
     $h = hote('phar', $config);
     Shell::quand('/wp-cli\.phar \]/', wpVraiTest());
@@ -78,6 +79,81 @@ cas('bin/wp : phar du recipe, wp du serveur, sinon téléchargement en curl -fsS
     }), '/usr/bin/php8.3  /srv/' . $h->getAlias() . '/.dep/wp-cli.phar');
     verifie('curl -fsS (jamais une page d\'erreur enregistrée comme phar)', Shell::appel('/curl/')['commande'] ?? null, 'curl -fsS -o /srv/' . $h->getAlias() . '/.dep/wp-cli.phar https://raw.githubusercontent.com/wp-cli/builds/gh-pages/phar/wp-cli.phar');
     contient('avertissement', sortie(), 'WP-CLI introuvable');
+});
+
+cas('transferWpPreferProject : choix dans le shell, script échappé d\'un bloc', static function (): void {
+    verifie('commande', transferWpPreferProject("/usr/bin/php -d 'a=1' ", 'wp'), 'sh -c ' . escapeshellarg(
+        "if [ -f vendor/wp-cli/wp-cli/php/boot-fs.php ] && [ -d vendor/wp-cli/wp-cli-bundle ]; then exec /usr/bin/php -d 'a=1' vendor/wp-cli/wp-cli/php/boot-fs.php \"\$@\"; fi; exec wp \"\$@\""
+    ) . ' wp');
+    absent('aucun placeholder laissé à Deployer', transferWpPreferProject('php', 'php /srv/x/.dep/wp-cli.phar'), '{{');
+});
+
+cas('bin/wp : WP-CLI du projet par défaut, phar sur option', static function (): void {
+    $config = array('_brut' => true, 'bin/php' => '/usr/bin/php8.3');
+    $h = hote('projet', $config);
+    Shell::quand('/wp-cli\.phar \]/', wpVraiTest());
+    $phar = "/usr/bin/php8.3 -d 'error_reporting=E_ALL & ~E_DEPRECATED & ~E_USER_DEPRECATED' /srv/" . $h->getAlias() . '/.dep/wp-cli.phar';
+
+    verifie('vendor du répertoire courant, sinon phar', dans($h, static function () {
+        return get('bin/wp');
+    }), transferWpPreferProject("/usr/bin/php8.3 -d 'error_reporting=E_ALL & ~E_DEPRECATED & ~E_USER_DEPRECATED'", $phar));
+    verifie('une seule détection du binaire du serveur', count(Shell::commandes()), 1);
+
+    Shell::reinitialiser();
+    Shell::quand('/wp-cli\.phar \]/', wpVraiTest());
+    $h = hote('phar', $config + array('transfer_wp_prefer_project' => false));
+    verifie('option désactivée : phar', dans($h, static function () {
+        return get('bin/wp');
+    }), "/usr/bin/php8.3 -d 'error_reporting=E_ALL & ~E_DEPRECATED & ~E_USER_DEPRECATED' /srv/" . $h->getAlias() . '/.dep/wp-cli.phar');
+});
+
+cas('bin/wp : valeur calculée une fois, WP-CLI choisi selon la release à chaque appel (exécution réelle)', static function (): void {
+    Shell::$reel = true;
+    $racine = dossierTemporaire();
+    $faux = static function (string $nom): string {
+        return '<?php echo "' . $nom . ' ", implode(" ", array_slice($argv, 1)), in_array("lit", $argv, true) ? " " . stream_get_contents(STDIN) : "", "\n";'
+            . ' exit(in_array("echoue", $argv, true) ? 3 : 0);';
+    };
+    mkdir("$racine/.dep");
+    file_put_contents("$racine/.dep/wp-cli.phar", $faux('phar'));
+
+    foreach (array('projet' => true, 'nue' => false, 'framework' => null) as $release => $bundle) {
+        mkdir("$racine/$release/vendor/wp-cli/wp-cli/php", 0777, true);
+        file_put_contents("$racine/$release/vendor/wp-cli/wp-cli/php/boot-fs.php", $faux('vendor'));
+
+        if ($bundle) {
+            mkdir("$racine/$release/vendor/wp-cli/wp-cli-bundle");
+        }
+
+        if ($bundle === false) {
+            unlink("$racine/$release/vendor/wp-cli/wp-cli/php/boot-fs.php");
+        }
+    }
+
+    $h = hote('reel', array('_brut' => true, 'bin/php' => PHP_BINARY, 'deploy_path' => $racine));
+    // Commande lancée depuis une release, comme le fait transferWpRun().
+    $wp = static function (string $release, string $commande) use ($h, $racine): string {
+        return trim(dans($h, static function () use ($release, $commande, $racine): string {
+            $sortie = '';
+            within("$racine/$release", static function () use ($commande, &$sortie): void {
+                $sortie = run(strpos($commande, '{{bin/wp}}') === false ? "{{bin/wp}} $commande" : $commande);
+            });
+
+            return $sortie;
+        }));
+    };
+
+    verifie('release avec le WP-CLI du projet', $wp('projet', 'db export -'), 'vendor db export -');
+    verifie('puis release sans vendor : phar, avec la même valeur', $wp('nue', 'db export -'), 'phar db export -');
+    verifie('et retour à la release du projet', $wp('projet', 'cli version'), 'vendor cli version');
+    verifie('framework sans bundle : phar', $wp('framework', 'cli version'), 'phar cli version');
+    verifie('entrée standard transmise (import par pipe)', $wp('projet', "printf 'SQL' | {{bin/wp}} db import - lit"), 'vendor db import - lit SQL');
+    leve('code de sortie transmis', static function () use ($wp): void {
+        $wp('projet', 'echoue');
+    }, \RuntimeException::class, 'code 3');
+    verifie('détection du phar une seule fois', count(array_filter(Shell::commandes(), static function (string $c): bool {
+        return strpos($c, 'wp-cli.phar ]') !== false;
+    })), 1);
 });
 
 cas('transferWpIsInstalled : marqueur, sortie de WP-CLI conservée', static function (): void {
