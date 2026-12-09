@@ -2550,8 +2550,10 @@ function transferMinimalRsyncOptions(): array
  * Récupère le seul favicon plutôt que la totalité des uploads, qui peuvent peser
  * plusieurs gigaoctets pour quelques kilo-octets réellement utiles à l'affichage
  * d'un onglet.
+ *
+ * @param bool $confirm faux si l'appelant a déjà confirmé l'écriture en local
  */
-function transferPullFavicon(Host $from, string $remoteUploads, string $uploads): void
+function transferPullFavicon(Host $from, string $remoteUploads, string $uploads, bool $confirm = true): void
 {
     // La base LOCALE d'abord : c'est elle qui sert le site local, donc c'est son
     // site_icon qui désigne le fichier que le navigateur va réclamer. Repli sur la
@@ -2620,7 +2622,9 @@ function transferPullFavicon(Host $from, string $remoteUploads, string $uploads)
         ));
     }
 
-    if (!transferConfirm(sprintf('Écrire ces %d fichier(s) dans ./%s ?', count($available), $uploads), false)) {
+    // $confirm vaut faux quand l'appelant a déjà obtenu un « oui » pour écrire dans les
+    // uploads locaux (uploads:pull --minimal) : pas de seconde question.
+    if ($confirm && !transferConfirm(sprintf('Écrire ces %d fichier(s) dans ./%s ?', count($available), $uploads), false)) {
         info('   Rien n\'a été écrit.');
 
         return;
@@ -2640,6 +2644,62 @@ function transferPullFavicon(Host $from, string $remoteUploads, string $uploads)
         trim($uploads, '/'),
         $suffix,
     ));
+}
+
+/**
+ * Récupère l'essentiel des uploads (uploads:pull --minimal) : rsync direct, sans les
+ * motifs de uploads_pull_minimal_exclude ni les fichiers au-delà du plafond, puis le
+ * favicon, garanti.
+ *
+ * Pas d'archive : rien n'est écrit sur le serveur, et un second pull ne transfère que
+ * les nouveautés. Pas de --delete : rien n'est supprimé en local.
+ *
+ * Le favicon passe par une étape à part parce que, pour rsync, --max-size l'emporte
+ * sur --include : l'inclure dans le rsync principal ne le garantirait pas. Après un
+ * « oui », il ne demande rien de plus ; quand la simulation ne trouve rien à copier,
+ * aucune question n'a encore été posée, il pose donc la sienne.
+ */
+function transferPullMinimal(Host $from, string $remoteUploads, string $uploads): void
+{
+    $options = transferMinimalRsyncOptions();
+    $maxSize = trim((string) get('uploads_pull_minimal_max_size'));
+    $excluded = array_map(
+        static fn(string $option): string => substr($option, strlen('--exclude=')),
+        array_values(preg_grep('/^--exclude=/', $options)),
+    );
+
+    info(sprintf('📦 Mode minimal. Plafond : <comment>%s</comment>', $maxSize !== '' ? $maxSize . ' par fichier' : 'aucun'));
+    info(sprintf('   Exclus : <comment>%s</comment>', $excluded !== [] ? implode(' ', $excluded) : 'rien'));
+
+    // Slash final : on synchronise le CONTENU du dossier, pas le dossier lui-même.
+    $source = rtrim($remoteUploads, '/') . '/';
+    $localUploads = rtrim(transferProjectRoot() . '/' . $uploads, '/');
+    runLocally('mkdir -p ' . escapeshellarg($localUploads));
+
+    info('🔍 Simulation (aucune écriture)...');
+    $preview = transferRsyncPreview($from, $source, null, $localUploads . '/', $options);
+
+    if ($preview['transfer'] === 0) {
+        info('✅ Rien à faire : la copie locale contient déjà ces fichiers.');
+        transferPullFavicon($from, $remoteUploads, $uploads, true);
+
+        return;
+    }
+
+    if (!transferConfirm(sprintf('Écrire %d fichier(s) dans ./%s ?', $preview['transfer'], $uploads), false)) {
+        info('   Rien n\'a été écrit.');
+
+        return;
+    }
+
+    transferRsync($from, $source, null, $localUploads . '/', $options);
+    info(sprintf(
+        '✅ Uploads essentiels récupérés : <comment>%d</comment> fichier(s) dans <comment>./%s</comment>',
+        $preview['transfer'],
+        trim($uploads, '/'),
+    ));
+
+    transferPullFavicon($from, $remoteUploads, $uploads, false);
 }
 
 /**
@@ -2766,14 +2826,26 @@ task('db:pull', static function (): void {
     transferImportHooks(null, 'transfer_after_import', false);
 });
 
-desc('Archive les uploads distants, les télécharge, puis propose l\'extraction dans le dossier uploads local (--favicon-only pour ne récupérer que le favicon)');
+desc('Archive les uploads distants, les télécharge, puis propose l\'extraction dans le dossier uploads local (--favicon-only : le favicon seul ; --minimal : l\'essentiel, sans les fichiers lourds)');
 task('uploads:pull', static function (): void {
     transferResetState();
     $from = currentHost();
     $label = $from->getAlias();
     $uploads = get('uploads_path');
 
+    if (input()->getOption('favicon-only') && input()->getOption('minimal')) {
+        throw error('--favicon-only et --minimal ne se combinent pas : --minimal récupère déjà le favicon.');
+    }
+
     info("🌍 Source : <comment>$label</comment> — {{deploy_path}}");
+
+    if (input()->getOption('minimal')) {
+        $remoteUploads = transferUploadsPath($from);
+        info("   Uploads distants : <comment>$remoteUploads</comment>");
+        transferPullMinimal($from, $remoteUploads, $uploads);
+
+        return;
+    }
 
     // Court-circuit avant toute analyse : inutile de parcourir des milliers de
     // fichiers pour n'en récupérer qu'une poignée.

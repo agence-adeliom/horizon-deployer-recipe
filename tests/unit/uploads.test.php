@@ -169,3 +169,135 @@ cas('transferMinimalRsyncOptions : filtres et plafond', static function (): void
         }, \InvalidArgumentException::class, 'uploads_pull_minimal_exclude');
     }
 });
+
+/** Bilan de la simulation rsync renvoyé par transferRsyncPreview(). */
+function uploadsSimulation(int $fichiers): void
+{
+    Shell::quand('/--dry-run/', "   → $fichiers fichier(s) à transférer, 0 à supprimer à la destination.", 'local');
+}
+
+/** Commandes rsync réelles (hors simulation), dans l'ordre. */
+function uploadsRsyncs(): array
+{
+    return array_values(array_filter(Shell::commandes(), static function (string $commande): bool {
+        return strpos($commande, 'rsync ') !== false && strpos($commande, '--dry-run') === false;
+    }));
+}
+
+cas('transferPullMinimal : simulation, confirmation, rsync filtré', static function (): void {
+    $h = hote('production');
+    $racine = (string) getenv('DEPLOYER_ROOT');
+    uploadsSimulation(3);
+    Shell::quand('/option get site_icon/', '');
+    entree(array(), true, array('y'));
+
+    dans($h, static function () use ($h): void {
+        transferPullMinimal($h, '/srv/p/shared/uploads', 'web/app/uploads');
+    });
+    $sortie = sortie();
+    uneCommande('dossier local créé', '#^mkdir -p ' . preg_quote(escapeshellarg("$racine/web/app/uploads"), '#') . '$#');
+    $rsyncs = uploadsRsyncs();
+    verifie('un seul rsync réel', count($rsyncs), 1);
+    contient('exclusions', $rsyncs[0] ?? '', "'--exclude=/gravity_forms/'");
+    contient('plafond', $rsyncs[0] ?? '', "'--max-size=1M'");
+    contient('contenu du dossier distant vers le dossier local', $rsyncs[0] ?? '', "'deploy@" . $h->getAlias() . ".exemple.test:/srv/p/shared/uploads/' " . escapeshellarg("$racine/web/app/uploads/"));
+    aucuneCommande('aucune suppression', '/--delete/');
+    contient('question', $sortie, 'Écrire 3 fichier(s) dans ./web/app/uploads ?');
+    contient('plafond annoncé', $sortie, 'Plafond : 1M par fichier');
+    contient('sans favicon, pas d\'échec', $sortie, 'Aucun favicon défini');
+});
+
+cas('transferPullMinimal : favicon garanti sans seconde question', static function (): void {
+    $h = hote('production');
+    uploadsSimulation(3);
+    uploadsFavicon('local');
+    Shell::quand('/^ls -1 /', "/srv/p/shared/uploads/2024/05/icone.png\n");
+    entree(array(), true, array('y'));
+
+    dans($h, static function () use ($h): void {
+        transferPullMinimal($h, '/srv/p/shared/uploads', 'web/app/uploads');
+    });
+    $rsyncs = uploadsRsyncs();
+    verifie('deux rsync réels', count($rsyncs), 2);
+    contient('favicon inclus', $rsyncs[1] ?? '', "'--include=icone.png'");
+    vrai('favicon sans plafond', strpos($rsyncs[1] ?? '--max-size', '--max-size') === false);
+    contient('favicon récupéré', sortie(), 'Favicon récupéré : 1 fichier(s)');
+});
+
+cas('transferPullMinimal : rien à faire, favicon proposé', static function (): void {
+    $h = hote('production');
+    uploadsSimulation(0);
+    uploadsFavicon('local');
+    Shell::quand('/^ls -1 /', "/srv/p/shared/uploads/2024/05/icone.png\n");
+    entree(array(), true, array('y'));
+
+    dans($h, static function () use ($h): void {
+        transferPullMinimal($h, '/srv/p/shared/uploads', 'web/app/uploads');
+    });
+    $sortie = sortie();
+    contient('rien à faire', $sortie, 'Rien à faire');
+    contient('question du favicon', $sortie, 'Écrire ces 1 fichier(s)');
+    $rsyncs = uploadsRsyncs();
+    verifie('seul le favicon est copié', count($rsyncs), 1);
+    contient('rsync du favicon', $rsyncs[0] ?? '', "'--include=icone.png'");
+});
+
+cas('transferPullMinimal -n : simulation seule', static function (): void {
+    $h = hote('production');
+    uploadsSimulation(3);
+    uploadsFavicon('local');
+    entree();
+
+    dans($h, static function () use ($h): void {
+        transferPullMinimal($h, '/srv/p/shared/uploads', 'web/app/uploads');
+    });
+    contient('rien d\'écrit', sortie(), 'Rien n\'a été écrit.');
+    verifie('aucun rsync réel', uploadsRsyncs(), array());
+    uneCommande('simulation lancée', '/--dry-run/');
+});
+
+cas('transferPullFavicon : sans question quand $confirm vaut false', static function (): void {
+    $h = hote('production');
+    uploadsFavicon('local');
+    Shell::quand('/^ls -1 /', "/srv/p/shared/uploads/2024/05/icone.png\n");
+    entree(array(), true);
+
+    transferPullFavicon($h, '/srv/p/shared/uploads', 'web/app/uploads', false);
+    vrai('aucune question', strpos(sortie(), 'Écrire ces') === false);
+    verifie('rsync lancé', count(uploadsRsyncs()), 1);
+});
+
+cas('transferPullMinimal : exécution réelle', static function (): void {
+    if (!rsync3()) {
+        saute('rsync 3 absent');
+    }
+
+    Shell::$reel = true;
+    Shell::quand('/option get site_icon/', '');
+    $source = dossierTemporaire();
+    mkdir("$source/2024/05", 0777, true);
+    mkdir("$source/gravity_forms/1-abc", 0777, true);
+    mkdir("$source/Mes fichiers", 0777, true);
+    file_put_contents("$source/2024/05/photo.jpg", str_repeat('a', 10 * 1024));
+    file_put_contents("$source/2024/05/grosse.jpg", str_repeat('b', 2 * 1024 * 1024));
+    file_put_contents("$source/gravity_forms/1-abc/cv.pdf", 'cv');
+    file_put_contents("$source/Mes fichiers/a.txt", 'a');
+    file_put_contents("$source/video.mp4", str_repeat('v', 1024));
+
+    $h = hoteLocal('source-reelle');
+    $h->set('uploads_pull_minimal_exclude', array_merge($h->get('uploads_pull_minimal_exclude'), array('/Mes fichiers/')));
+    entree(array(), true, array('y'));
+    dans($h, static function () use ($h, $source): void {
+        transferPullMinimal($h, $source, 'web/app/uploads');
+    });
+
+    $local = (string) getenv('DEPLOYER_ROOT') . '/web/app/uploads';
+    $copies = array();
+    $iterateur = new \RecursiveIteratorIterator(new \RecursiveDirectoryIterator($local, \FilesystemIterator::SKIP_DOTS));
+
+    foreach ($iterateur as $fichier) {
+        $copies[] = substr($fichier->getPathname(), strlen($local) + 1);
+    }
+
+    verifie('seule la petite image est copiée', $copies, array('2024/05/photo.jpg'));
+});
