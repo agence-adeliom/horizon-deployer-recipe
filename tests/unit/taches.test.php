@@ -123,6 +123,32 @@ cas('uploads:pull --favicon-only : seuls les fichiers du favicon', static functi
     contient('rsync filtré', Shell::appel('/rsync /')['commande'] ?? '', "'--include=icone.png' '--exclude=*' '/srv/$alias/shared/uploads/'");
 });
 
+cas('uploads:pull --minimal : rsync direct, sans archive', static function (): void {
+    $boite = tachesBoite();
+    $alias = $boite->getAlias();
+    Shell::quand('/^if \[ -d /', '+true');
+    Shell::quand('/readlink -f/', "/srv/$alias/shared/uploads");
+    Shell::quand('/--dry-run/', '   → 4 fichier(s) à transférer, 0 à supprimer à la destination.', 'local');
+    Shell::quand('/option get site_icon/', '');
+    entree(array('minimal' => true), true, array('y'));
+
+    tache('uploads:pull', $boite);
+    aucuneCommande('aucune analyse ni archive', '/find |tar /');
+    vrai('aucun répertoire de travail sur le serveur', tachesRang('/^mkdir/', $alias) < 0);
+    $rsync = uneCommande('rsync plafonné', '/^set -o pipefail\nrsync .*--max-size=1M/');
+    contient('depuis les uploads réels', $rsync['commande'] ?? '', "/srv/$alias/shared/uploads/'");
+});
+
+cas('uploads:pull --favicon-only --minimal : refusé', static function (): void {
+    $boite = tachesBoite();
+    entree(array('favicon-only' => true, 'minimal' => true), true, array('y'));
+
+    leve('options incompatibles', static function () use ($boite): void {
+        tache('uploads:pull', $boite);
+    }, \Throwable::class, 'ne se combinent pas');
+    verifie('aucune commande', Shell::commandes(), array());
+});
+
 cas('db:push -n : rien n\'est exporté ni écrasé', static function (): void {
     $boite = tachesBoite();
     entree(array('from' => 'local', 'to' => $boite->getAlias()));

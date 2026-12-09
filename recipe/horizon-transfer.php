@@ -11,6 +11,7 @@
 |
 |   dep db:pull       <hôte>                  distant → local
 |   dep uploads:pull  <hôte>                  distant → local
+|                     [--favicon-only|--minimal]
 |   dep db:push       <hôte> --from=X         local|distant → distant
 |   dep uploads:push  <hôte> --from=X         local|distant → distant
 |
@@ -56,7 +57,7 @@ use Symfony\Component\Console\Output\OutputInterface;
 // donc la redéclaration est fatale avant même qu'un `if (defined(...)) return;`
 // n'ait pu s'exécuter. La constante ci-dessous sert donc de marqueur de version,
 // utile pour tester la présence du recipe depuis un deploy.php.
-define('HORIZON_TRANSFER_RECIPE', '1.11.1');
+define('HORIZON_TRANSFER_RECIPE', '1.12.0');
 
 /*
 |--------------------------------------------------------------------------
@@ -80,6 +81,38 @@ set('transfer_backup_dir', '{{deploy_path}}/.dep/backups');
 // release. Valeur par défaut Bedrock ; pour un WordPress classique :
 // set('uploads_path', 'wp-content/uploads');
 set('uploads_path', 'web/app/uploads');
+
+// Terminal où s'affichent les compteurs sur une seule ligne (simulations et transferts
+// rsync lancés depuis cette machine). Deployer relaie la sortie des tâches ligne par
+// ligne et ne sait pas réécrire une ligne en place : le compteur écrit donc directement
+// sur le terminal. Sans terminal (CI, ssh sans -t), ou à '', retour aux lignes.
+set('transfer_progress_tty', '/dev/tty');
+
+// uploads:pull --minimal : l'essentiel des uploads, sans ce qui pèse et ne sert pas en
+// local. Le plafond (format de rsync --max-size : 500K, 1M, 1.5M ; vide = aucun) vaut
+// fichier par fichier : un original trop lourd est écarté, ses miniatures restent.
+// Les motifs sont ceux de rsync --exclude ; un « / » initial les ancre à la racine des
+// uploads. Pour en ajouter : set('uploads_pull_minimal_exclude', array_merge(get('uploads_pull_minimal_exclude'), ['*.psd']));
+set('uploads_pull_minimal_max_size', '1M');
+set('uploads_pull_minimal_exclude', [
+    '/gravity_forms/',
+    '/ShortpixelBackups/',
+    '/backup/',
+    '/wc-logs/',
+    '/woocommerce_uploads/',
+    '/wpforms/',
+    '/elementor/css/',
+    '/et-cache/',
+    '*.mp4',
+    '*.mov',
+    '*.m4v',
+    '*.webm',
+    '*.avi',
+    '*.zip',
+    '*.rar',
+    '*.7z',
+    '*.tar.gz',
+]);
 
 // WP-CLI local. Les tâches s'exécutent dans le conteneur DDEV, où `wp` est dans le PATH.
 //
@@ -270,6 +303,7 @@ set('bin/wp', function () {
 });
 
 option('favicon-only', null, InputOption::VALUE_NONE, 'uploads:pull : ne récupère que le favicon du site (site_icon) au lieu de tous les uploads');
+option('minimal', null, InputOption::VALUE_NONE, 'uploads:pull : ne récupère que l\'essentiel des uploads (exclusions et plafond de taille), favicon compris');
 option('fix-collations', null, InputOption::VALUE_NONE, 'db:pull / db:push : réécrit les collations du dump absentes de la destination au lieu d\'échouer');
 option('from', null, InputOption::VALUE_REQUIRED, 'Environnement source : local ou alias d\'hôte');
 option('to', null, InputOption::VALUE_REQUIRED, 'Environnement de destination : alias d\'hôte');
@@ -746,6 +780,32 @@ function transferRsyncCommand(?Host $from, string $fromPath, ?Host $to, string $
 }
 
 /**
+ * Fragment shell qui ouvre le terminal de {{transfer_progress_tty}} sur le
+ * descripteur 3 et pose dep_tty=1, ou laisse dep_tty vide (réglage vide, pas de
+ * terminal : CI, ssh sans -t, script exécuté sur un serveur).
+ *
+ * L'échec d'ouverture est testé dans un `if`, pour ne pas déclencher `set -e`.
+ * Le chemin est lu ici, en local : seul un script lancé sur cette machine voit le
+ * terminal de qui lance `dep`. Sur un serveur, /dev/tty ne s'ouvre pas.
+ */
+function transferProgressTtyOpen(): string
+{
+    $tty = trim((string) get('transfer_progress_tty'));
+
+    if ($tty === '') {
+        return 'dep_tty=';
+    }
+
+    return sprintf('dep_tty=; if { exec 3>%s; } 2>/dev/null; then dep_tty=1; fi', escapeshellarg($tty));
+}
+
+/** Fragment shell qui efface la ligne du compteur et referme le terminal. */
+function transferProgressTtyClose(): string
+{
+    return 'if [ -n "$dep_tty" ]; then printf \'\r\033[K\' >&3; exec 3>&-; fi';
+}
+
+/**
  * Simule un rsync et compte ce qu'il ferait réellement, sans rien écrire.
  *
  * Sert à répondre AVANT d'agir à la question « pourquoi rien n'a été copié ? » :
@@ -753,7 +813,17 @@ function transferRsyncCommand(?Host $from, string $fromPath, ?Host $to, string $
  * pas le contenu. Un fichier modifié à taille et date identiques serait donc
  * ignoré — d'où l'option --checksum pour comparer sur le contenu.
  *
- * @return array{transfer: int, delete: int}
+ * Avec --stats parmi les options, le bilan de rsync donne aussi le volume à transférer
+ * (« Total transferred file size »), lu dans la même passe : sur un gros arbre
+ * distant, une seconde simulation doublerait le temps de listage. La clé « bytes »
+ * n'existe qu'avec --stats, et vaut null si ce bilan est illisible (rsync qui ne
+ * l'émet pas).
+ *
+ * $showProgress à faux : rien n'est affiché en direct (ni paliers, ni bilan brut),
+ * l'appelant présente lui-même le résultat. uploads:pull --minimal s'en sert pour
+ * n'afficher qu'une ligne.
+ *
+ * @return array{transfer: int, delete: int, bytes?: ?int}
  */
 function transferRsyncPreview(
     ?Host $from,
@@ -761,7 +831,8 @@ function transferRsyncPreview(
     ?Host $to,
     string $toPath,
     array $extraOptions = [],
-    int $totalFiles = 0
+    int $totalFiles = 0,
+    bool $showProgress = true
 ): array {
     // -ii (double) et non -i : avec -i simple, rsync n'émet AUCUNE ligne pour les
     // fichiers inchangés, il n'y aurait donc rien à compter pour jauger l'avancement.
@@ -781,6 +852,27 @@ function transferRsyncPreview(
     $step = $totalFiles > 0 ? max(1, (int) floor($totalFiles / 10)) : 500;
     $suffix = $totalFiles > 0 ? sprintf(' sur ~%d', $totalFiles) : '';
 
+    // Avec un terminal, un compteur sur une ligne (voir transferProgressTtyOpen()).
+    // Sans terminal, les paliers en lignes si $showProgress, rien sinon.
+    $lines = $showProgress
+        ? <<<'SH'
+                elif [ "$dep_n" -ge "$dep_next" ]; then
+                    dep_next=$((dep_n + :STEP:))
+                    printf '   … %d fichiers analysés:SUFFIX:\n' "$dep_n"
+        SH
+        : '';
+    $progress = <<<'SH'
+                if [ -n "$dep_tty" ]; then
+                    if [ $((dep_n % 50)) -eq 0 ]; then
+                        printf '\r      … %d fichiers analysés:SUFFIX:' "$dep_n" >&3
+                    fi
+        :LINES:
+                fi
+        SH;
+    $progress = strtr($progress, [':LINES:' => $lines]);
+    $ttyOpen = transferProgressTtyOpen();
+    $ttyClose = transferProgressTtyClose();
+
     // `set -e` est indispensable : sans lui, un rsync en échec renverrait
     // silencieusement « 0 fichier à transférer ».
     $script = strtr(
@@ -791,39 +883,73 @@ function transferRsyncPreview(
             dep_n=0
             dep_t=0
             dep_d=0
+            dep_s=
             dep_next=:STEP:
+        :TTY_OPEN:
             while IFS= read -r dep_line; do
                 dep_n=$((dep_n + 1))
                 case $dep_line in
                     '<'*|'>'*) dep_t=$((dep_t + 1)) ;;
                     '*deleting'*) dep_d=$((dep_d + 1)) ;;
+                    'Total transferred file size:'*) dep_s=$(printf '%s' "$dep_line" | tr -cd '0-9') ;;
                 esac
-                if [ "$dep_n" -ge "$dep_next" ]; then
-                    dep_next=$((dep_n + :STEP:))
-                    printf '   … %d fichiers analysés:SUFFIX:\n' "$dep_n"
-                fi
+        :PROGRESS:
             done
+        :TTY_CLOSE:
             printf '   → %d fichier(s) à transférer, %d à supprimer à la destination.\n' "$dep_t" "$dep_d"
+            if [ -n "${dep_s:-}" ]; then
+                printf '   → %s octet(s) à transférer.\n' "$dep_s"
+            fi
         }
         SH,
         [
-            ':RSYNC:' => $command,
-            ':STEP:' => (string) $step,
-            ':SUFFIX:' => $suffix,
+            ':TTY_OPEN:' => $ttyOpen,
+            ':PROGRESS:' => $progress,
+            ':TTY_CLOSE:' => $ttyClose,
         ],
     );
+    $script = strtr($script, [
+        ':RSYNC:' => $command,
+        ':STEP:' => (string) $step,
+        ':SUFFIX:' => $suffix,
+    ]);
 
-    $output = transferRun($runOn, $script, ['timeout' => 14400, 'real_time_output' => true]);
+    $output = transferRun($runOn, $script, ['timeout' => 14400, 'real_time_output' => $showProgress]);
 
     // La dernière ligne porte le bilan, et sert à la fois d'affichage et de résultat.
     if (!preg_match('/(\d+) fichier\(s\) à transférer, (\d+) à supprimer/', $output, $matches)) {
         throw new \RuntimeException('Impossible de lire le bilan de la simulation rsync.');
     }
 
-    return [
+    $result = [
         'transfer' => (int) $matches[1],
         'delete' => (int) $matches[2],
     ];
+
+    if (in_array('--stats', $extraOptions, true)) {
+        $result['bytes'] = preg_match('/(\d+) octet\(s\) à transférer\./', $output, $bytes) ? (int) $bytes[1] : null;
+    }
+
+    return $result;
+}
+
+/**
+ * Taille lisible, en unités binaires et notation française : 512 o, 10 Ko, 4,2 Mo.
+ */
+function transferHumanBytes(int $bytes): string
+{
+    $units = ['o', 'Ko', 'Mo', 'Go', 'To'];
+    $value = (float) $bytes;
+    $unit = 0;
+
+    while ($value >= 1024 && $unit < count($units) - 1) {
+        $value /= 1024;
+        $unit++;
+    }
+
+    $number = $unit === 0 ? (string) $bytes : number_format($value, 1, ',', ' ');
+
+    return preg_replace('/,0$/', '', $number) . ' ' . $units[$unit];
 }
 
 function transferRsync(?Host $from, string $fromPath, ?Host $to, string $toPath, array $extraOptions = []): void
@@ -843,15 +969,19 @@ function transferRsync(?Host $from, string $fromPath, ?Host $to, string $toPath,
         set -o pipefail
         :RSYNC: | {
             dep_last=-100
+        :TTY_OPEN:
             while IFS= read -r -d $'\r' dep_line; do
                 set -- $dep_line
                 dep_pct=${2%\%}
                 case $dep_pct in (*[!0-9]*|'') continue;; esac
-                if [ "$dep_pct" -ge "$((dep_last + 10))" ]; then
+                if [ -n "$dep_tty" ]; then
+                    printf '\r      … %s transférés (%s, %s, reste %s)\033[K' "$2" "$1" "$3" "$4" >&3
+                elif [ "$dep_pct" -ge "$((dep_last + 10))" ]; then
                     dep_last=$dep_pct
                     printf '   … %s transférés (%s, %s, reste %s)\n' "$2" "$1" "$3" "$4"
                 fi
             done
+        :TTY_CLOSE:
             # Ce qui suit le dernier \r porte le bilan --stats de rsync. Il lève
             # l'ambiguïté d'un transfert à 0 % : rsync n'envoie que ce qui diffère,
             # donc « 0 fichier » signifie que la destination était déjà à jour, et
@@ -864,7 +994,11 @@ function transferRsync(?Host $from, string $fromPath, ?Host $to, string $toPath,
                       -e 's/ bytes$/ octets/' || true
         }
         SH,
-        [':RSYNC:' => $rsync],
+        [
+            ':RSYNC:' => $rsync,
+            ':TTY_OPEN:' => transferProgressTtyOpen(),
+            ':TTY_CLOSE:' => transferProgressTtyClose(),
+        ],
     );
 
     transferRun($runOn, $script, ['timeout' => 14400, 'real_time_output' => true]);
@@ -2472,11 +2606,61 @@ function transferFaviconFiles(?Host $env): array
 }
 
 /**
+ * Options rsync du mode minimal de uploads:pull : un --exclude par motif, dans l'ordre
+ * du réglage, puis le plafond de taille.
+ *
+ * Le plafond s'applique fichier par fichier, et non par média : un original de 6 Mo
+ * est écarté mais ses miniatures restent, ce qui suffit à l'affichage partout où le
+ * thème n'appelle pas la taille « full ».
+ *
+ * Les réglages sont contrôlés ici, avant toute commande : un plafond mal écrit
+ * (« 1 Mo ») ferait échouer rsync en plein transfert.
+ *
+ * @return string[]
+ */
+function transferMinimalRsyncOptions(): array
+{
+    $patterns = get('uploads_pull_minimal_exclude');
+    $patterns = is_array($patterns) ? array_values($patterns) : array($patterns);
+    $options = array();
+
+    foreach ($patterns as $pattern) {
+        $pattern = (string) $pattern;
+
+        if (trim($pattern) === '' || strpbrk($pattern, "\r\n") !== false) {
+            throw new \InvalidArgumentException(sprintf(
+                'Motif invalide dans uploads_pull_minimal_exclude : « %s » (vide ou sur plusieurs lignes).',
+                $pattern,
+            ));
+        }
+
+        $options[] = '--exclude=' . $pattern;
+    }
+
+    $maxSize = trim((string) get('uploads_pull_minimal_max_size'));
+
+    if ($maxSize !== '') {
+        if (!preg_match('/^\d+(\.\d+)?[KMGkmg]?$/', $maxSize)) {
+            throw new \InvalidArgumentException(sprintf(
+                'Valeur invalide pour uploads_pull_minimal_max_size : « %s » (attendu : 500K, 1M, 1.5M, ou vide).',
+                $maxSize,
+            ));
+        }
+
+        $options[] = '--max-size=' . $maxSize;
+    }
+
+    return $options;
+}
+
+/**
  * Récupère le seul favicon plutôt que la totalité des uploads, qui peuvent peser
  * plusieurs gigaoctets pour quelques kilo-octets réellement utiles à l'affichage
  * d'un onglet.
+ *
+ * @param bool $confirm faux si l'appelant a déjà confirmé l'écriture en local
  */
-function transferPullFavicon(Host $from, string $remoteUploads, string $uploads): void
+function transferPullFavicon(Host $from, string $remoteUploads, string $uploads, bool $confirm = true): void
 {
     // La base LOCALE d'abord : c'est elle qui sert le site local, donc c'est son
     // site_icon qui désigne le fichier que le navigateur va réclamer. Repli sur la
@@ -2545,7 +2729,9 @@ function transferPullFavicon(Host $from, string $remoteUploads, string $uploads)
         ));
     }
 
-    if (!transferConfirm(sprintf('Écrire ces %d fichier(s) dans ./%s ?', count($available), $uploads), false)) {
+    // $confirm vaut faux quand l'appelant a déjà obtenu un « oui » pour écrire dans les
+    // uploads locaux (uploads:pull --minimal) : pas de seconde question.
+    if ($confirm && !transferConfirm(sprintf('Écrire ces %d fichier(s) dans ./%s ?', count($available), $uploads), false)) {
         info('   Rien n\'a été écrit.');
 
         return;
@@ -2565,6 +2751,78 @@ function transferPullFavicon(Host $from, string $remoteUploads, string $uploads)
         trim($uploads, '/'),
         $suffix,
     ));
+}
+
+/**
+ * Récupère l'essentiel des uploads (uploads:pull --minimal) : rsync direct, sans les
+ * motifs de uploads_pull_minimal_exclude ni les fichiers au-delà du plafond, puis le
+ * favicon, garanti.
+ *
+ * Pas d'archive : rien n'est écrit sur le serveur, et un second pull ne transfère que
+ * les nouveautés. Pas de --delete : rien n'est supprimé en local.
+ *
+ * Le favicon passe par une étape à part parce que, pour rsync, --max-size l'emporte
+ * sur --include : l'inclure dans le rsync principal ne le garantirait pas. Après un
+ * « oui », il ne demande rien de plus ; quand la simulation ne trouve rien à copier,
+ * aucune question n'a encore été posée, il pose donc la sienne.
+ */
+function transferPullMinimal(Host $from, string $remoteUploads, string $uploads): void
+{
+    $options = transferMinimalRsyncOptions();
+    $maxSize = trim((string) get('uploads_pull_minimal_max_size'));
+    $excluded = array_map(
+        static fn(string $option): string => substr($option, strlen('--exclude=')),
+        array_values(preg_grep('/^--exclude=/', $options)),
+    );
+
+    info(sprintf('📦 Mode minimal. Plafond : <comment>%s</comment>', $maxSize !== '' ? $maxSize . ' par fichier' : 'aucun'));
+    info(sprintf('   Exclus : <comment>%s</comment>', $excluded !== [] ? implode(' ', $excluded) : 'rien'));
+
+    // Slash final : on synchronise le CONTENU du dossier, pas le dossier lui-même.
+    $source = rtrim($remoteUploads, '/') . '/';
+    $localUploads = rtrim(transferProjectRoot() . '/' . $uploads, '/');
+
+    info('🔍 Simulation (aucune écriture ; jusqu\'à une minute sur un gros site)...');
+    $preview = transferRsyncPreview($from, $source, null, $localUploads . '/', array_merge($options, ['--stats']), 0, false);
+    // Volume de ce qui sera réellement téléchargé : exclusions, plafond et fichiers déjà
+    // présents en local sont décomptés par rsync lui-même.
+    $volume = isset($preview['bytes']) ? transferHumanBytes($preview['bytes']) : null;
+
+    if ($preview['transfer'] === 0) {
+        info('✅ Rien à faire : la copie locale contient déjà ces fichiers.');
+        transferPullFavicon($from, $remoteUploads, $uploads, true);
+
+        return;
+    }
+
+    info(sprintf(
+        '   → <comment>%d</comment> fichier(s) à télécharger%s',
+        $preview['transfer'],
+        $volume !== null ? ', <comment>' . $volume . '</comment>' : '',
+    ));
+
+    if (!transferConfirm(sprintf(
+        'Écrire %d fichier(s)%s dans ./%s ?',
+        $preview['transfer'],
+        $volume !== null ? ' (' . $volume . ')' : '',
+        $uploads,
+    ), false)) {
+        info('   Rien n\'a été écrit.');
+
+        return;
+    }
+
+    // Créé après la confirmation seulement : en -n ou après un « non », rien n'est
+    // écrit. La simulation n'en a pas besoin, rsync accepte une destination absente.
+    runLocally('mkdir -p ' . escapeshellarg($localUploads));
+    transferRsync($from, $source, null, $localUploads . '/', $options);
+    info(sprintf(
+        '✅ Uploads essentiels récupérés : <comment>%d</comment> fichier(s) dans <comment>./%s</comment>',
+        $preview['transfer'],
+        trim($uploads, '/'),
+    ));
+
+    transferPullFavicon($from, $remoteUploads, $uploads, false);
 }
 
 /**
@@ -2691,14 +2949,26 @@ task('db:pull', static function (): void {
     transferImportHooks(null, 'transfer_after_import', false);
 });
 
-desc('Archive les uploads distants, les télécharge, puis propose l\'extraction dans le dossier uploads local (--favicon-only pour ne récupérer que le favicon)');
+desc('Archive les uploads distants, les télécharge, puis propose l\'extraction dans le dossier uploads local (--favicon-only : le favicon seul ; --minimal : l\'essentiel, sans les fichiers lourds)');
 task('uploads:pull', static function (): void {
     transferResetState();
     $from = currentHost();
     $label = $from->getAlias();
     $uploads = get('uploads_path');
 
+    if (input()->getOption('favicon-only') && input()->getOption('minimal')) {
+        throw error('--favicon-only et --minimal ne se combinent pas : --minimal récupère déjà le favicon.');
+    }
+
     info("🌍 Source : <comment>$label</comment> — {{deploy_path}}");
+
+    if (input()->getOption('minimal')) {
+        $remoteUploads = transferUploadsPath($from);
+        info("   Uploads distants : <comment>$remoteUploads</comment>");
+        transferPullMinimal($from, $remoteUploads, $uploads);
+
+        return;
+    }
 
     // Court-circuit avant toute analyse : inutile de parcourir des milliers de
     // fichiers pour n'en récupérer qu'une poignée.

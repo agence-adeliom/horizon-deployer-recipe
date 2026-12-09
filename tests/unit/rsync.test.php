@@ -101,6 +101,15 @@ cas('transferRsyncPreview : script de simulation (set -e, pipefail, paliers)', s
     contient('« < » (envoi) compté comme « > » (réception)', $script, "'<'*|'>'*) dep_t=");
     verifie('exécuté sur le serveur commun', $appel['env'] ?? null, $prod->getAlias());
     verifie('délai', $appel['timeout'] ?? null, 14400);
+    vrai('progression affichée par défaut', ($appel['temps_reel'] ?? false) === true);
+
+    Shell::reinitialiser();
+    Shell::quand('/--dry-run/', "   → 3 fichier(s) à transférer, 1 à supprimer à la destination.\n");
+    transferRsyncPreview($prod, '/srv/p/', $staging, '/srv/s/', array(), 0, false);
+    $appel = Shell::appel('/--dry-run/');
+    vrai('sans progression : rien en direct', ($appel['temps_reel'] ?? true) === false);
+    contient('compteur sur le terminal', $appel['commande'] ?? '', '>&3');
+    absent('pas de paliers en lignes', $appel['commande'] ?? '', "printf '   … %d fichiers analysés");
 
     Shell::reinitialiser();
     Shell::quand('/--dry-run/', "   → 0 fichier(s) à transférer, 0 à supprimer à la destination.\n");
@@ -113,6 +122,40 @@ cas('transferRsyncPreview : script de simulation (set -e, pipefail, paliers)', s
     leve('bilan absent : exception', static function () use ($prod, $staging): void {
         transferRsyncPreview($prod, '/srv/p/', $staging, '/srv/s/');
     }, \RuntimeException::class, 'Impossible de lire le bilan');
+});
+
+cas('transferRsyncPreview --stats : volume à transférer lu dans le bilan de rsync', static function (): void {
+    list($prod, $staging) = rsyncMemeServeur();
+    $capture = null;
+    Shell::quand('/--dry-run/', rsyncSimule(
+        "printf '%s\\n' '>f+++++++++ a.jpg' '' 'Number of files: 2' 'Total transferred file size: 1,234,567 bytes' 'Total bytes sent: 99'",
+        $capture
+    ));
+
+    verifie('volume lu, séparateurs retirés', transferRsyncPreview($prod, '/p/', $staging, '/s/', array('--stats')), array('transfer' => 1, 'delete' => 0, 'bytes' => 1234567));
+    contient('volume affiché', (string) $capture, '1234567 octet(s)');
+
+    Shell::reinitialiser();
+    Shell::quand('/--dry-run/', rsyncSimule("printf '%s\\n' '>f+++++++++ a.jpg'"));
+    verifie('--stats sans bilan lisible : volume inconnu', transferRsyncPreview($prod, '/p/', $staging, '/s/', array('--stats')), array('transfer' => 1, 'delete' => 0, 'bytes' => null));
+
+    Shell::reinitialiser();
+    Shell::quand('/--dry-run/', rsyncSimule("printf '%s\\n' '>f+++++++++ a.jpg' 'Total transferred file size: 5 bytes'"));
+    verifie('sans --stats : clé absente', transferRsyncPreview($prod, '/p/', $staging, '/s/'), array('transfer' => 1, 'delete' => 0));
+});
+
+cas('transferHumanBytes : tailles lisibles', static function (): void {
+    verifie('octets', transferHumanBytes(512), '512 o');
+    verifie('Ko entiers', transferHumanBytes(10240), '10 Ko');
+    verifie('Mo décimaux', transferHumanBytes(4404019), '4,2 Mo');
+    verifie('Go', transferHumanBytes(3 * 1024 * 1024 * 1024), '3 Go');
+});
+
+cas('transferRsyncPreview sans progression : bilan lu, même sans terminal (exécution réelle)', static function (): void {
+    list($prod, $staging) = rsyncMemeServeur();
+    Shell::quand('/--dry-run/', rsyncSimule("printf '%s\\n' '>f+++++++++ a.jpg' '.f          b.jpg'"));
+
+    verifie('bilan', transferRsyncPreview($prod, '/p/', $staging, '/s/', array(), 0, false), array('transfer' => 1, 'delete' => 0));
 });
 
 cas('transferRsyncPreview : comptage réel des lignes -ii (envoi, réception, suppression)', static function (): void {
@@ -175,6 +218,53 @@ cas('transferRsync : paliers de 10 % et bilan --stats traduit (exécution réell
     leve('rsync en échec : exception (pipefail)', static function () use ($prod, $staging): void {
         transferRsync($prod, '/p/', $staging, '/s/');
     }, \RuntimeException::class);
+});
+
+cas('transferProgressTtyOpen : ouverture testée, réglage vide = jamais de terminal', static function (): void {
+    Suite::$courant->set('transfer_progress_tty', '/dev/tty');
+    verifie('ouverture sans échec possible', transferProgressTtyOpen(), "dep_tty=; if { exec 3>'/dev/tty'; } 2>/dev/null; then dep_tty=1; fi");
+    Suite::$courant->set('transfer_progress_tty', '');
+    verifie('désactivé', transferProgressTtyOpen(), 'dep_tty=');
+    Suite::$courant->set('transfer_progress_tty', '/inexistant/tty');
+    verifie('terminal absent : pas d\'échec, pas de compteur', Shell::bash('set -e; ' . transferProgressTtyOpen() . '; echo "[$dep_tty]"'), "[]\n");
+});
+
+cas('transferRsync : avec un terminal, compteur sur une ligne au lieu des paliers (exécution réelle du script)', static function (): void {
+    list($prod, $staging) = rsyncMemeServeur();
+    $tty = dossierTemporaire() . '/tty';
+    touch($tty);
+    Suite::$courant->set('transfer_progress_tty', $tty);
+    $capture = null;
+    $fichier = dossierTemporaire() . '/sortie-rsync';
+    file_put_contents($fichier, implode("\r", array(
+        '      1.00K   5%   1.00MB/s    0:00:09',
+        '     10.00K 100%   1.00MB/s    0:00:00 (xfr#2, to-chk=0/2)',
+        "\nNumber of regular files transferred: 2\nTotal transferred file size: 10,240 bytes\n",
+    )));
+    Shell::quand('/--info=progress2/', rsyncSimule('cat ' . escapeshellarg($fichier), $capture));
+
+    transferRsync($prod, '/p/', $staging, '/s/');
+    $ecrit = (string) file_get_contents($tty);
+    contient('progression sur le terminal', $ecrit, "\r      … 5% transférés (1.00K, 1.00MB/s, reste 0:00:09)");
+    contient('100 % sur le terminal', $ecrit, '… 100% transférés');
+    verifie('ligne effacée à la fin', substr($ecrit, -4), "\r\033[K");
+    absent('aucun palier en lignes', (string) $capture, 'transférés (');
+    contient('bilan toujours en lignes', (string) $capture, 'fichiers transférés : 2');
+});
+
+cas('transferRsyncPreview : avec un terminal, compteur sur une ligne (exécution réelle du script)', static function (): void {
+    list($prod, $staging) = rsyncMemeServeur();
+    $tty = dossierTemporaire() . '/tty';
+    touch($tty);
+    Suite::$courant->set('transfer_progress_tty', $tty);
+    $capture = null;
+    Shell::quand('/--dry-run/', rsyncSimule("for i in $(seq 1 120); do printf '>f+++++++++ f%d\\n' \$i; done", $capture));
+
+    verifie('bilan', transferRsyncPreview($prod, '/p/', $staging, '/s/', array(), 120), array('transfer' => 120, 'delete' => 0));
+    $ecrit = (string) file_get_contents($tty);
+    contient('compteur sur le terminal', $ecrit, "\r      … 100 fichiers analysés sur ~120");
+    verifie('ligne effacée à la fin', substr($ecrit, -4), "\r\033[K");
+    absent('aucun palier en lignes', (string) $capture, 'fichiers analysés');
 });
 
 cas('rsync réel entre deux dossiers : simulation puis copie', static function (): void {

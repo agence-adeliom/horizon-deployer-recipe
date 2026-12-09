@@ -328,6 +328,9 @@ function hoteDefauts(Host $h, array $config): void
     if (empty($config['_brut'])) {
         $h->set('bin/wp', 'wp');
         $h->set('bin/wp_local', 'wp');
+        // Sortie des scripts identique, que la suite tourne dans un terminal ou non :
+        // le compteur sur une ligne ne s'active que dans les cas qui le demandent.
+        $h->set('transfer_progress_tty', '');
     }
 
     foreach ($config as $cle => $valeur) {
