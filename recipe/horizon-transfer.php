@@ -6387,6 +6387,13 @@ function assetsBuildDir(string $themeDir): string
  * pourcentage de webpack, l'étape de Vite). Le journal est relu à chaque tour (tail sur
  * un fichier) : aucun pipe ne bufferise la sortie de l'outil. Sans terminal, une ligne
  * toutes les 15 secondes. Le code de sortie de la commande est propagé (wait).
+ *
+ * Deux processus écrivent sur le terminal : ce script, directement, et le maître de
+ * Deployer, qui relaie les lignes du worker avec un décalage (relève toutes les 30 ms) puis
+ * efface à partir du curseur ([K) avant d'écrire. Chaque ligne d'état ramène donc le
+ * curseur en colonne 0 ( final) : une ligne relayée la remplace au lieu de s'y accoler.
+ * La première ligne d'état attend une seconde, le temps que le maître relaie la ligne
+ * `info` écrite juste avant l'étape.
  */
 function assetsBuildStepScript(string $cwd, string $command, string $log, string $label, bool $countPackages): string
 {
@@ -6405,17 +6412,18 @@ function assetsBuildStepScript(string $cwd, string $command, string $log, string
         ( :COMMAND: ) </dev/null >:LOG: 2>&1 &
         dep_pid=$!
         while kill -0 "$dep_pid" 2>/dev/null; do
+            sleep 1
+            kill -0 "$dep_pid" 2>/dev/null || break
             dep_s=$(( $(date +%s) - dep_start ))
             dep_status=$(tail -c 2048 :LOG: 2>/dev/null | tr '\r' '\n' | sed "s/${dep_esc}\[[0-9;?]*[A-Za-z]//g" | grep -v '^[[:space:]]*$' | tail -n 1 | cut -c 1-70)
         :COUNTER:
             dep_time=$(printf '%d:%02d' $((dep_s / 60)) $((dep_s % 60)))
             if [ -n "$dep_tty" ]; then
-                printf '\r      … %s %s  %s\033[K' :LABEL: "$dep_time" "$dep_status" >&3
+                printf '\r      … %s %s  %s\033[K\r' :LABEL: "$dep_time" "$dep_status" >&3
             elif [ "$dep_s" -ge "$dep_next" ]; then
                 dep_next=$((dep_s + 15))
                 printf '   … %s %s  %s\n' :LABEL: "$dep_time" "$dep_status"
             fi
-            sleep 1
         done
         wait "$dep_pid"
         dep_rc=$?

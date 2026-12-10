@@ -252,6 +252,88 @@ cas('assetsBuildStep : exécution réelle, terminal mis à jour, ligne effacée,
     verifie('journal supprimé', array_filter($journaux, static fn(string $f): bool => filemtime($f) >= time() - 10), array());
 });
 
+/**
+ * Lignes d'état écrites sur le terminal : [étape, temps, état] pour chaque mise à jour complète,
+ * qui doit se terminer par l'effacement de fin de ligne puis le retour en colonne 0.
+ *
+ * @return array<int, array{0: string, 1: string, 2: string}>
+ */
+function assetsMisesAJour(string $ecrit): array
+{
+    preg_match_all('/\r      … (\S+) (\d+:\d{2})  ([^\r\033]*)\033\[K\r/', $ecrit, $m, PREG_SET_ORDER);
+
+    return array_map(static fn(array $l): array => array($l[1], $l[2], $l[3]), $m);
+}
+
+cas('assetsBuildStep : ligne d\'état mise à jour chaque seconde, avec l\'étape en cours (exécution réelle)', static function (): void {
+    Shell::$reel = true;
+    $dossier = dossierTemporaire();
+    $tty = dossierTemporaire() . '/tty';
+    touch($tty);
+    Suite::$courant->set('transfer_progress_tty', $tty);
+
+    assetsBuildStep($dossier, 'for i in 1 2 3 4 5; do mkdir -p node_modules/p$i; echo "paquet $i"; sleep 1; done', 'installation', true);
+    $installation = assetsMisesAJour((string) file_get_contents($tty));
+    vrai('au moins 3 mises à jour pendant l\'installation (' . count($installation) . ')', count($installation) >= 3);
+    verifie('toujours le libellé « installation »', array_values(array_unique(array_column($installation, 0))), array('installation'));
+    vrai('temps écoulé qui avance', count(array_unique(array_column($installation, 1))) >= 3);
+    vrai('dernière ligne de l\'outil qui change', count(array_unique(array_column($installation, 2))) >= 3);
+    absent('première ligne après une seconde, pas à 0:00', (string) file_get_contents($tty), 'installation 0:00');
+    verifie('ligne effacée à la fin', substr((string) file_get_contents($tty), -4), "\r\033[K");
+
+    file_put_contents($tty, '');
+    assetsBuildStep($dossier, 'for p in 25 50 75 100; do echo "  $p% building"; sleep 1; done', 'build', false);
+    $build = assetsMisesAJour((string) file_get_contents($tty));
+    vrai('au moins 2 mises à jour pendant le build (' . count($build) . ')', count($build) >= 2);
+    verifie('libellé « build » seulement', array_values(array_unique(array_column($build, 0))), array('build'));
+    contient('pourcentage de l\'outil', implode("\n", array_column($build, 2)), '% building');
+    $sortie = sortie();
+    contient('bilan de l\'installation', $sortie, '✓ installation en 0:0');
+    contient('bilan du build', $sortie, '✓ build en 0:0');
+});
+
+cas('assetsBuildStep : vrai dep sous pseudo-terminal, lignes relayées jamais accolées à la ligne d\'état', static function (): void {
+    $linux = disponible('script --version');
+
+    if (!$linux && !disponible('script -q /dev/null true < /dev/null')) {
+        saute('script (pseudo-terminal) absent');
+    }
+
+    $vendor = dirname(AUTOLOAD_TESTS);
+    $racineDeployer = is_dir("$vendor/deployer/deployer/recipe") ? "$vendor/deployer/deployer" : dirname($vendor);
+    $projet = dossierTemporaire();
+    mkdir("$projet/theme");
+    file_put_contents("$projet/deploy.php", '<?php
+namespace Deployer;
+require "recipe/common.php";
+require_once ' . var_export(RECIPE_TESTE, true) . ';
+localhost("x")->set("deploy_path", __DIR__ . "/srv");
+task("essai", function () {
+    info("avant l\'installation");
+    assetsBuildStep(__DIR__ . "/theme", "for i in 1 2 3 4 5; do mkdir -p node_modules/p\$i; echo paquet \$i; sleep 1; done", "installation", true);
+    assetsBuildStep(__DIR__ . "/theme", "for p in 25 50 75 100; do echo \"\$p% building\"; sleep 1; done", "build", false);
+    info("fin");
+});
+');
+    $capture = "$projet/terminal.log";
+    $dep = escapeshellarg(PHP_BINARY) . ' ' . escapeshellarg("$racineDeployer/bin/dep") . ' essai -f deploy.php';
+    $commande = $linux
+        ? 'script -q -c ' . escapeshellarg($dep) . ' ' . escapeshellarg($capture)
+        : 'script -q ' . escapeshellarg($capture) . ' ' . $dep;
+    Shell::bash('cd ' . escapeshellarg($projet) . ' && TERM=xterm-256color ' . $commande . ' < /dev/null > /dev/null 2>&1');
+
+    $ecrit = (string) file_get_contents($capture);
+    $mises = assetsMisesAJour($ecrit);
+    $etapes = array_count_values(array_column($mises, 0));
+    vrai('plusieurs mises à jour de l\'installation (' . ($etapes['installation'] ?? 0) . ')', ($etapes['installation'] ?? 0) >= 3);
+    vrai('plusieurs mises à jour du build (' . ($etapes['build'] ?? 0) . ')', ($etapes['build'] ?? 0) >= 2);
+    contient('bilan de l\'installation relayé', $ecrit, '✓ installation en');
+    contient('bilan du build relayé', $ecrit, '✓ build en');
+
+    $accolees = array_filter(preg_split('/[\r\n]/', $ecrit) ?: array(), static fn(string $segment): bool => strpos($segment, '… ') !== false && strpos($segment, 'info') !== false);
+    verifie('aucune ligne info accolée à une ligne d\'état', array_values($accolees), array());
+});
+
 cas('assetsBuildStep : échec, sortie complète affichée puis erreur', static function (): void {
     Shell::$reel = true;
     $dossier = dossierTemporaire();

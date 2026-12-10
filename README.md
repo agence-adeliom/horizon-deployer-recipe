@@ -293,6 +293,9 @@ Une installation ou un build en échec arrête le déploiement avant la bascule,
 
 **Progression.** Avec un terminal, une ligne se met à jour chaque seconde, comme le compteur
 des transferts rsync : nom de l'étape, temps écoulé, puis dernière ligne affichée par l'outil.
+Elle est effacée à la fin de l'étape, qui laisse une ligne de bilan (`✓ build en 0:42`).
+Chaque mise à jour ramène le curseur en début de ligne : une ligne relayée par Deployer
+pendant l'étape la remplace au lieu de s'y accoler.
 Pendant l'installation, la ligne compte aussi les dossiers de `node_modules`. La sortie
 complète de l'outil va dans un fichier temporaire. Si la commande échoue, ce fichier est
 affiché en entier, puis supprimé. Sans terminal (CI, `ssh` sans `-t`) ou avec
