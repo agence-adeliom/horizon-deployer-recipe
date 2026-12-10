@@ -52,6 +52,12 @@ cas('valeurs par défaut', static function (): void {
         'transfer_backup_keep' => 10,
         'transfer_wp_php_args' => "-d 'error_reporting=E_ALL & ~E_DEPRECATED & ~E_USER_DEPRECATED'",
         'roles_check' => true,
+        'assets_build' => false,
+        'assets_build_manifests' => array('manifest.json', '.vite/manifest.json', 'mix-manifest.json'),
+        'assets_build_timeout' => 900,
+        'assets_build_chmod' => true,
+        'language_update' => false,
+        'language_update_locales' => array(),
         'uploads_pull_minimal_max_size' => '1M',
         'uploads_pull_minimal_exclude' => array(
             '/gravity_forms/',
@@ -81,6 +87,23 @@ cas('valeurs par défaut', static function (): void {
     }
 });
 
+cas('build des assets : détection tant que les clés ne sont pas définies', static function (): void {
+    $h = hote('defauts');
+
+    foreach (array('assets_build_install', 'assets_build_script', 'assets_build_dir') as $cle) {
+        vrai("$cle non définie", !dans($h, static function () use ($cle) {
+            return has($cle);
+        }));
+    }
+
+    verifie('assets_build_path sans thème', dans($h, static function () {
+        return get('assets_build_path');
+    }), '');
+    verifie('assets_build_path avec thème', dans(hote('theme', array('theme' => 'sage')), static function () {
+        return parse(get('assets_build_path'));
+    }), 'web/app/themes/sage');
+});
+
 cas('transfer_progress_tty : le terminal par défaut', static function (): void {
     $h = hote('brut', array('_brut' => true));
     verifie('défaut', dans($h, static function () {
@@ -91,12 +114,12 @@ cas('transfer_progress_tty : le terminal par défaut', static function (): void 
 cas('tâches déclarées, visibles ou cachées, once', static function (): void {
     $taches = Deployer::get()->tasks;
 
-    foreach (array('db:pull', 'uploads:pull', 'db:push', 'uploads:push', 'build:check', 'db:backup', 'wp:update-db', 'roles:check', 'roles:status', 'http-auth:setup', 'http-auth:update', 'http-auth:remove') as $nom) {
+    foreach (array('db:pull', 'uploads:pull', 'db:push', 'uploads:push', 'build:check', 'db:backup', 'wp:update-db', 'roles:check', 'roles:status', 'http-auth:setup', 'http-auth:update', 'http-auth:remove', 'npm:install-and-build', 'deploy:language') as $nom) {
         vrai("$nom visible", $taches->has($nom) && !$taches->get($nom)->isHidden());
         vrai("$nom décrite", $taches->has($nom) && (string) $taches->get($nom)->getDescription() !== '');
     }
 
-    foreach (array('transfer:cleanup', 'deploy:db-backup', 'deploy:http-auth') as $nom) {
+    foreach (array('transfer:cleanup', 'deploy:db-backup', 'deploy:http-auth', 'deploy:assets-build', 'deploy:language-update') as $nom) {
         vrai("$nom cachée", $taches->has($nom) && $taches->get($nom)->isHidden());
     }
 
@@ -109,7 +132,8 @@ cas('points d\'accroche sur dep deploy', static function (): void {
     $taches = Deployer::get()->tasks;
 
     verifie('avant deploy : build:check puis roles:check', $taches->get('deploy')->getBefore(), array('build:check', 'roles:check'));
-    verifie('avant deploy:symlink : authentification HTTP et sauvegarde', $taches->get('deploy:symlink')->getBefore(), array('deploy:http-auth', 'deploy:db-backup'));
+    verifie('avant deploy:symlink : build, authentification HTTP, sauvegarde, puis traductions', $taches->get('deploy:symlink')->getBefore(), array('deploy:assets-build', 'deploy:http-auth', 'deploy:db-backup', 'deploy:language-update'));
+    verifie('npm:install-and-build et deploy:language jamais accrochées directement', array(transferDeployHook('npm:install-and-build'), transferDeployHook('deploy:language')), array(null, null));
     verifie('après deploy:success : wp:update-db puis roles:status', $taches->get('deploy:success')->getAfter(), array('wp:update-db', 'roles:status'));
     verifie('rien sur deploy:unlock', array($taches->get('deploy:unlock')->getBefore(), $taches->get('deploy:unlock')->getAfter()), array(array(), array()));
 });

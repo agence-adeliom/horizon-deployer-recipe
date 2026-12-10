@@ -7,10 +7,10 @@ Deux suites complémentaires :
 
 ## Résumé
 
-- 111 fonctions dans `recipe/horizon-transfer.php` : les 111 ont des tests unitaires. Pour 53 d'entre elles, une partie du comportement ne se voit qu'en intégration : SSH, WP-CLI et MariaDB réels, questions proxifiées entre worker et master. La colonne « Reste à l'intégration » le détaille.
-- 15 tâches, 6 réglages calculés (closures) et les 7 réglages `http_auth*` : tous sont couverts en unitaire. Les quatre tâches de transfert y sont testées entières, avec un hôte `localhost()` seulement (sans SSH).
+- 135 fonctions dans `recipe/horizon-transfer.php` : les 135 ont des tests unitaires. Pour 53 d'entre elles, une partie du comportement ne se voit qu'en intégration : SSH, WP-CLI et MariaDB réels, questions proxifiées entre worker et master. La colonne « Reste à l'intégration » le détaille.
+- 19 tâches, 7 réglages calculés (closures), les 7 réglages `http_auth*` et les réglages `assets_build*` et `language_update*` : tous sont couverts en unitaire. Les quatre tâches de transfert y sont testées entières, avec un hôte `localhost()` seulement (sans SSH).
 - Authentification HTTP (26 fonctions `httpAuth*`, `http-auth:setup`, `http-auth:update`, `http-auth:remove`, `deploy:http-auth`) : aucun scénario d'intégration pour l'instant. Les serveurs de test n'ont pas de serveur web, et le scénario `90-http-auth` demande d'y ajouter Apache.
-- 45 mutations représentatives du recipe, réparties sur les 14 fichiers d'avant l'authentification HTTP, font toutes échouer la suite. Le fichier `http-auth` a été vérifié pendant son écriture par des mutations ponctuelles (sonde, remise en état, droits, échappement curl), non comptées ici.
+- 45 mutations représentatives du recipe, réparties sur les 14 fichiers d'avant l'authentification HTTP, font toutes échouer la suite. 11 mutations du build des assets et des traductions (accroche directe, activation, manifeste, code de sortie, archive gardée, ordre des scripts, échec de traduction fatal, garde contre la double exécution, une seule mise à jour de la ligne d'état, ligne d'état sans retour en colonne 0, libellé figé) font aussi échouer la suite. Le fichier `http-auth` a été vérifié pendant son écriture par des mutations ponctuelles (sonde, remise en état, droits, échappement curl), non comptées ici.
 - Bugs exposés, marqués `casBug()` (signalés sans faire échouer la suite, qui échoue s'ils disparaissent) : voir « Bugs connus » en fin de document.
 
 ## Fonctions
@@ -136,6 +136,21 @@ Deux suites complémentaires :
 | `httpAuthLegacyProvider` | `http-auth` (fichiers réels en local : paquet absent, ordre application puis environnement, `WP_ENV` absent ou vide (`production.php`) ou invalide, `env()` ; racine `{{release_path}}`, lecture en échec simulée) | Release d'un vrai projet Horizon au travers de SSH | Non couvert (pas encore de scénario `90-http-auth`) |
 | `httpAuthFileMode` | `http-auth` (par les tâches : droits conservés) | `stat` GNU ou BSD du serveur | Non couvert (pas encore de scénario `90-http-auth`) |
 | `httpAuthPasswordAsker` | `http-auth` | | Non couvert (pas encore de scénario `90-http-auth`) |
+| `transferDeployHook` | `assets` (arbre réel de `recipe/common.php`, deploy.php types chargés dans un autre processus) | | Non couvert |
+| `assetsBuildTheme` | `assets` (sans `theme`, sans `package.json`, chemin qui remonte) | | Non couvert |
+| `assetsBuildCheckRelative` | `assets` | | Non couvert |
+| `assetsBuildPackageManager` | `assets` (npm, yarn, pnpm, aucun, plusieurs) | | Non couvert |
+| `assetsBuildInstallCommand` | `assets` (par lockfile, surcharge, surcharge vide) | Vrais `npm ci`, `yarn` et `pnpm` | Non couvert |
+| `assetsBuildScript` | `assets` (ordre de priorité, aucun script, JSON invalide, surcharge) | | Non couvert |
+| `assetsBuildManifest` | `assets` | | Non couvert |
+| `assetsBuildDir` | `assets` (public/build, repli, aucun ou plusieurs candidats, vide, sans manifeste, clé explicite) | | Non couvert |
+| `assetsBuildStepScript` | `assets` | | Non couvert |
+| `assetsBuildStep` | `assets` (exécution réelle : terminal simulé par un fichier, au moins 3 mises à jour par étape avec le bon libellé, couleurs et retours chariot retirés, pourcentage repris, compteur de paquets, échec avec sortie complète, sans terminal ; vrai `dep` sous pseudo-terminal (`script`) : mises à jour relayées par le maître de Deployer sans ligne accolée) | Vrais Vite, webpack et npm ; vrai terminal sous `ddev deployer` | Non couvert |
+| `assetsBuildRun` | `assets` (exécution réelle avec un faux npm : archive vérifiée et supprimée, envoi et extraction simulés, droits ; build en échec et build sans manifeste sans aucune commande distante ; build déjà fait) | Envoi rsync et extraction sur un vrai serveur | Non couvert |
+| `languageUpdateIsLocale` | `traductions` | | Non couvert |
+| `languageUpdateLocales` | `traductions` (détection, lignes parasites, `en_US`, clé) | `wp language core list` réel | Non couvert |
+| `languageUpdateCommands` | `traductions` | | Non couvert |
+| `languageUpdateRun` | `traductions` (release, Gravity Forms, échec d'une commande, WordPress non installé, langue illisible) | Téléchargements réels depuis wordpress.org et TranslationsPress | Non couvert |
 
 ## Tâches et réglages calculés
 
@@ -156,6 +171,9 @@ Deux suites complémentaires :
 | `http-auth:remove` | `http-auth` (fichiers réels en local) | Site réellement déprotégé | Non couvert (pas encore de scénario `90-http-auth`) |
 | `deploy:http-auth` | `http-auth` (fichiers réels en local ; avertissement de double authentification lu dans la release déployée, détection en échec) | Avant `deploy:symlink` d'un vrai déploiement, `.htaccess` versionné ou partagé | Non couvert (pas encore de scénario `90-http-auth`) |
 | `http_auth`, `http_auth_user`, `http_auth_realm`, `http_auth_htaccess`, `http_auth_htpasswd`, `http_auth_bcrypt_cost`, `http_auth_except_paths`, `http_auth_allow_ips` | `http-auth` (défauts, surcharges par hôte) | | Non couvert (pas encore de scénario `90-http-auth`) |
+| `npm:install-and-build`, `deploy:assets-build` | `assets` (inerte par défaut, invocation sur activation, `build_check` désactivé signalé, accroche du projet respectée) | Dans un vrai `dep deploy` | Non couvert |
+| `deploy:language`, `deploy:language-update` | `traductions`, `assets` (accroche du projet respectée) | Idem | Non couvert |
+| `assets_build*`, `language_update*` | `declarations` (défauts, clés de détection non définies) | | Non couvert |
 | Points d'accroche et `fail()` | `declarations` | Ordre d'exécution réel dans `dep deploy` | `60-roles` (ordre réel dans `dep deploy`), `30` (`fail()`) |
 | Options, défauts, marqueur de version | `declarations` | | Indirect (`--strategy`, `--checksum`, `--fix-collations`, `--favicon-only`, `--from`, `--to` ; `--minimal` non couvert) |
 | `bin/wp_local`, `bin/wp`, `transfer_wp_prefer_project` | `wp-cli` | Téléchargement réel du phar | Tous (WP-CLI dans le PATH ; pas de téléchargement du phar) |

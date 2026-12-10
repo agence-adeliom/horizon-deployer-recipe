@@ -63,7 +63,7 @@ Le recipe fournit un défaut pour `bin/wp` (WP-CLI distant, téléchargé à la 
 [Quel WP-CLI sur le serveur ?](#quel-wp-cli-sur-le-serveur-)). Pour surcharger `bin/wp`,
 redéfinissez-le **après** le `require_once`.
 
-Le recipe modifie le comportement de `dep deploy` à six endroits, chacun désarmable :
+Le recipe modifie le comportement de `dep deploy` aux endroits suivants, chacun désarmable :
 
 - il **vérifie avant tout que le code local est exactement le commit déployé**, les assets
   étant buildés en local (voir [Garde-fou du build local](#garde-fou-du-build-local)) ;
@@ -84,6 +84,12 @@ Le recipe modifie le comportement de `dep deploy` à six endroits, chacun désar
   `http_auth: true` sont concernées (voir
   [Authentification HTTP des préproductions](#authentification-http-des-préproductions)).
   Sans cette clé, `false` par défaut, rien ne change.
+- sur activation explicite seulement (`assets_build`, `language_update`, `false` par défaut),
+  il **builde les assets du thème et les envoie dans la release**, puis **installe et met à
+  jour les traductions**, avant la bascule du symlink (voir
+  [Build des assets et traductions au déploiement](#build-des-assets-et-traductions-au-déploiement)).
+  Sans ces clés, rien ne change, même pour un projet qui a ses propres tâches
+  `npm:install-and-build` et `deploy:language`.
 
 Ajoutez à votre `.gitignore` :
 
@@ -109,6 +115,8 @@ Ajoutez à votre `.gitignore` :
 | `dep http-auth:setup <hôte>` | - | Installe l'authentification HTTP (bloc en tête du `.htaccess`, `.htpasswd` dans `shared/`) sur une préproduction dont l'inventaire porte `http_auth: true`. Refusée sur un hôte que WordPress considère en production. Le bloc est ensuite réinjecté à chaque déploiement, avant `deploy:symlink` |
 | `dep http-auth:update <hôte>` | - | Change l'identifiant et le mot de passe d'une authentification HTTP déjà installée. Seul le `.htpasswd` est réécrit |
 | `dep http-auth:remove <hôte>` | - | Retire le bloc du `.htaccess` de la release en ligne. Le `.htpasswd` est conservé pour une réactivation |
+| `npm:install-and-build` | - | Builde les assets du thème en local, puis les envoie dans la release. Lancée par `dep deploy` avant `deploy:symlink` si `assets_build` vaut `true` |
+| `dep deploy:language <hôte>` | - | Installe et met à jour les traductions du cœur, des extensions et de Gravity Forms. Lancée par `dep deploy` avant `deploy:symlink` si `language_update` vaut `true`. À la main, elle agit sur la release en ligne |
 
 Un « environnement » est soit `local`, soit l'alias d'un hôte Deployer.
 
@@ -193,6 +201,131 @@ où la tête git est détachée.
 set('build_check_paths', ['web/app/themes/{{theme}}', 'resources/assets']);
 set('build_check', false);  // projet qui builde sur le serveur
 ```
+
+### Build des assets et traductions au déploiement
+
+Les projets Horizon buildent les assets du thème sur la machine qui déploie (dans le
+conteneur DDEV avec `ddev deployer`), puis les envoient dans la release. Ils mettent aussi
+à jour les traductions avant la bascule. Le recipe fournit ces deux tâches, sous les noms
+que les projets emploient déjà : `npm:install-and-build` et `deploy:language`.
+
+**Activation explicite.** Les deux tâches ne tournent pendant `dep deploy` que si le
+`deploy.php` le demande :
+
+```php
+// deploy.php, après le require_once
+set('theme', 'adeliom');
+set('assets_build', true);     // npm:install-and-build avant deploy:symlink
+set('language_update', true);  // deploy:language avant deploy:symlink
+```
+
+Sans ces clés, rien ne change. Le recipe n'accroche jamais `npm:install-and-build` ni
+`deploy:language` directement : il accroche deux tâches cachées, `deploy:assets-build` et
+`deploy:language-update`, qui ne font rien tant que leur clé vaut `false`. Deux raisons :
+
+- Deployer ne dédoublonne pas les accroches. Un `before('deploy:symlink', 'npm:install-and-build')`
+  posé par le recipe et un autre posé par le projet lanceraient le build deux fois.
+- Un `task('npm:install-and-build', ...)` dans le `deploy.php` remplace seulement le corps de
+  la tâche du recipe. Ses accroches restent celles du projet.
+
+Un projet non migré garde donc son build, ses traductions et leur ordre. Seules deux lignes
+`task deploy:assets-build` et `task deploy:language-update` apparaissent dans la sortie. Si
+une clé est activée alors que le `deploy.php` accroche encore la tâche, le recipe ne la
+relance pas et affiche un avertissement.
+
+**Migrer un projet.**
+
+1. Supprimer du `deploy.php` les tâches `npm:install-and-build` et `deploy:language`, et leurs
+   accroches (`before('deploy:symlink', 'npm:install-and-build')`,
+   `after('npm:install-and-build', 'deploy:language')`, etc.).
+2. Ajouter `set('assets_build', true)` et `set('language_update', true)`.
+3. Régler les clés `assets_build_*` si la détection ne convient pas (voir plus bas).
+4. Vérifier l'ordre avec `dep tree deploy`, puis déployer une préproduction.
+
+**Ordre avant `deploy:symlink`.** `deploy:assets-build`, `deploy:http-auth`,
+`deploy:db-backup`, puis `deploy:language-update`. Le build échoue donc avant toute autre
+écriture sur le serveur. Les traductions passent après la sauvegarde de la base : l'installeur
+de Gravity Forms charge l'extension de la nouvelle release sur la base en ligne.
+
+**Cohérence avec `build:check`.** `build:check`, lancée avant `deploy`, garantit que le code
+local est le commit déployé et que le thème n'a pas de modification non commitée. C'est ce qui
+rend fiable un build fait en local. Avec `build_check` à `false`, `deploy:assets-build`
+l'affiche en avertissement.
+
+#### Ce que fait npm:install-and-build
+
+1. **Thème** : `web/app/themes/{{theme}}`, ou `assets_build_path`. Sans `theme` ni
+   `assets_build_path`, ou sans `package.json`, la tâche s'arrête en nommant la clé à régler.
+2. **Installation**, d'après le lockfile du thème, sauf si `assets_build_install` est
+   définie (`''` : aucune installation) :
+
+   | Lockfile | Commande |
+   |---|---|
+   | `package-lock.json` | `npm ci --no-audit --no-fund` |
+   | `yarn.lock` | `yarn install --frozen-lockfile` |
+   | `pnpm-lock.yaml` | `pnpm install --frozen-lockfile` |
+   | aucun | `npm install --no-audit --no-fund`, avec un avertissement |
+
+   Plusieurs lockfiles : le premier de cette liste, avec un avertissement.
+3. **Build** : premier script présent dans `package.json` parmi `build:production`,
+   `production` et `build`, lancé par le gestionnaire du lockfile (`npm run`, `yarn run`,
+   `pnpm run`). `assets_build_script` impose un autre script. `''` signifie que le build est
+   déjà fait : il est seulement vérifié.
+4. **Contrôle du dossier du build**, après le build et avant toute écriture sur le serveur.
+   Le dossier est `assets_build_dir` si la clé est définie, sans recherche. Sinon, c'est
+   `public/build` s'il existe (Sage 11, Vite). Sinon, c'est le seul de `build`, `dist` et
+   `static/app/dist` qui contient un manifeste. Aucun ou plusieurs : la tâche s'arrête et
+   demande de régler `assets_build_dir`. Dans tous les cas, le dossier doit exister, ne pas
+   être vide et contenir l'un des manifestes de `assets_build_manifests` (`manifest.json`,
+   `.vite/manifest.json`, `mix-manifest.json`). Les fichiers de configuration JavaScript
+   (`vite.config.*`, `webpack.mix.js`) ne sont pas lus : leurs chemins sont souvent calculés.
+5. **Archive** `tar.gz` dans `{{transfer_local_tmp_dir}}`, relue par `tar -tzf` avant l'envoi.
+6. **Envoi** par rsync dans le dossier du build de la release, créé par `mkdir -p`, avec le
+   compteur de progression des transferts du recipe. Extraction, puis suppression de
+   l'archive distante, même si l'extraction échoue.
+7. **Droits** 755 sur les dossiers et 644 sur les fichiers (`assets_build_chmod`, `true` par
+   défaut). Ces droits ne coûtent presque rien. Ils évitent un build illisible par le serveur
+   web quand le poste qui builde a un `umask` restrictif.
+8. L'archive locale est supprimée dans tous les cas (`finally`).
+
+Une installation ou un build en échec arrête le déploiement avant la bascule, sans rien
+écrire sur le serveur. `assets_build_timeout` (900 s par défaut) borne chaque étape.
+
+**Progression.** Avec un terminal, une ligne se met à jour chaque seconde, comme le compteur
+des transferts rsync : nom de l'étape, temps écoulé, puis dernière ligne affichée par l'outil.
+Elle est effacée à la fin de l'étape, qui laisse une ligne de bilan (`✓ build en 0:42`).
+Chaque mise à jour ramène le curseur en début de ligne : une ligne relayée par Deployer
+pendant l'étape la remplace au lieu de s'y accoler.
+Pendant l'installation, la ligne compte aussi les dossiers de `node_modules`. La sortie
+complète de l'outil va dans un fichier temporaire. Si la commande échoue, ce fichier est
+affiché en entier, puis supprimé. Sans terminal (CI, `ssh` sans `-t`) ou avec
+`transfer_progress_tty` à `''`, une ligne s'affiche toutes les 15 secondes. Ce qu'on voit
+dépend de l'outil, dont la sortie n'est pas un terminal :
+
+- `npm ci` n'affiche rien avant la fin (`added 812 packages in 41s`) : la ligne donne le
+  temps écoulé et le nombre de paquets déjà dans `node_modules` ;
+- Vite n'a pas de pourcentage. Hors terminal, il n'affiche pas non plus son compteur
+  `transforming (N)`. La ligne donne l'étape en cours : `transforming...`,
+  `✓ 523 modules transformed.`, `rendering chunks...`, `computing gzip size...` ;
+- webpack et Laravel Mix affichent un pourcentage seulement si le script de build le demande
+  (`--progress`, `ProgressPlugin`). La ligne reprend alors ce pourcentage
+  (`45% building 120/300 modules`). Le recipe n'ajoute aucune option au script.
+
+#### Ce que fait deploy:language
+
+Elle tourne dans `{{release_or_current_path}}` : la nouvelle release pendant un déploiement,
+la release en ligne à la main (`dep deploy:language <hôte>`).
+
+- WordPress non installé (premier déploiement sur une base vide) : avertissement, rien d'autre.
+- Locales : `language_update_locales` si elle n'est pas vide, sinon la langue active du site
+  (`wp language core list --status=active`). `en_US` n'a rien à installer. Un site
+  multilingue (Polylang, WPML) déclare ses langues dans `language_update_locales`.
+- Commandes : `language core install <locale>`, `language core update`,
+  `language plugin install --all <locale>`, `language plugin update --all`, toutes avec
+  `--skip-plugins --skip-themes`. Si Gravity Forms est actif, `GFForms::install_translations()`
+  récupère ses traductions sur TranslationsPress. Cet appel charge les extensions.
+- Chaque commande en échec n'est qu'un avertissement : le déploiement continue, et la release
+  garde les traductions déjà présentes.
 
 ### Sauvegarde de la base à chaque déploiement
 
@@ -1124,10 +1257,20 @@ Surchargeable depuis `deploy.php` ou l'inventaire, **après** le `require_once`.
 | `http_auth_except_paths` | `['/.well-known/acme-challenge/']` | Préfixes d'URL servis sans authentification (renouvellement Let's Encrypt, webhooks). Sans `#` ni saut de ligne |
 | `http_auth_allow_ips` | `[]` | IP servies sans authentification, en plus de `127.0.0.1`, `::1` et des IP détectées pour le serveur. Une adresse ou un réseau par élément (`203.0.113.10`, `10.1`, `198.51.100.0/24`). Derrière un proxy, adresses complètes seulement |
 | `http_auth_proxy_ips` | `[]` | Adresses ou réseaux du reverse proxy placé devant Apache, tels qu'Apache les voit dans `REMOTE_ADDR`. Les IP autorisées sont alors comparées au dernier élément de `X-Forwarded-For` |
+| `assets_build` | `false` | Lance `npm:install-and-build` avant `deploy:symlink`. Inerte si le `deploy.php` accroche déjà cette tâche (avertissement) |
+| `assets_build_path` | `web/app/themes/{{theme}}` si `theme` est défini | Dossier du thème qui contient `package.json`, relatif à la racine du projet. Sans `theme` ni cette clé, la tâche échoue en le disant |
+| `assets_build_install` | non définie : d'après le lockfile | Commande d'installation des dépendances, lancée dans le thème. `''` : aucune installation |
+| `assets_build_script` | non définie : `build:production`, puis `production`, puis `build` | Script de `package.json` lancé par le gestionnaire de paquets. `''` : build déjà fait, seulement vérifié |
+| `assets_build_dir` | non définie : `public/build`, sinon le seul de `build`, `dist`, `static/app/dist` à porter un manifeste | Dossier du build, relatif au thème. Définie, aucune recherche n'est faite |
+| `assets_build_manifests` | `manifest.json`, `.vite/manifest.json`, `mix-manifest.json` | Le dossier du build doit contenir l'un d'eux. `[]` : aucun exigé, le dossier doit seulement être non vide |
+| `assets_build_timeout` | `900` | Délai maximal de l'installation, puis du build, en secondes |
+| `assets_build_chmod` | `true` | Droits 755 sur les dossiers et 644 sur les fichiers du build extrait dans la release |
+| `language_update` | `false` | Lance `deploy:language` avant `deploy:symlink`, après la sauvegarde de la base. Inerte si le `deploy.php` accroche déjà cette tâche (avertissement) |
+| `language_update_locales` | `[]` : langue active du site, lue par WP-CLI | Locales à installer (`['fr_FR', 'de_DE']`). `en_US` est ignorée |
 | `transfer_update_db` | `true` | Accroche `wp:update-db` à `deploy:success`. À `false`, la tâche ne fait rien, même lancée à la main |
 | `transfer_wp_prefer_project` | `true` | `bin/wp` lance le WP-CLI du projet (`vendor/wp-cli/wp-cli-bundle`) quand la release d'où il est appelé en contient un, le binaire du serveur sinon. À `false`, toujours le binaire du serveur (voir « Quel WP-CLI sur le serveur ? ») |
 | `transfer_wp_php_args` | `-d 'error_reporting=E_ALL & ~E_DEPRECATED & ~E_USER_DEPRECATED'` | Options PHP du `wp-cli.phar` installé par le recipe et du WP-CLI du projet : masque par défaut les notices de dépréciation qu'une bibliothèque ancienne émet à chaque appel WP-CLI sous PHP 8+. `''` pour garder la configuration PHP du serveur. Sans effet quand `wp` est trouvé dans le PATH |
-| `transfer_progress_tty` | `/dev/tty` | Terminal où s'affichent les compteurs sur une seule ligne des transferts rsync et des simulations lancés depuis cette machine. Sans terminal (CI, ssh sans `-t`) ou à `''`, la progression s'affiche en lignes, tous les 10 % |
+| `transfer_progress_tty` | `/dev/tty` | Terminal où s'affichent les compteurs sur une seule ligne des transferts rsync, des simulations et du build des assets lancés depuis cette machine. Sans terminal (CI, ssh sans `-t`) ou à `''`, la progression s'affiche en lignes, tous les 10 % (toutes les 15 s pour le build des assets) |
 | `uploads_pull_minimal_max_size` | `1M` | Plafond de taille par fichier de `uploads:pull --minimal`, au format de `rsync --max-size` (`500K`, `1M`, `1.5M`). `''` pour aucun plafond |
 | `uploads_pull_minimal_exclude` | dossiers de Gravity Forms, des optimiseurs d'images, de WooCommerce, de WPForms et des caches de constructeurs, vidéos et archives | Motifs `rsync --exclude` écartés par `uploads:pull --minimal`. Un `/` initial ancre le motif à la racine des uploads. Le favicon est copié même s'il correspond |
 | `transfer_search_replace_skip_tables` | `*_wf*` | Tables exclues du search-replace (jokers acceptés) |
@@ -1202,6 +1345,10 @@ Exemple ci-dessus : projets Horizon utilisant le champ « Texte chiffré » avec
   `deploy:success`. Attention en revanche à ne pas s'appuyer sur l'idée que `deploy:failed`
   serait vide — c'est vrai du `recipe/common.php` nu, mais la plupart des projets y
   accrochent `deploy:unlock` et des actions de récupération.
+- **Ordre des accroches avant `deploy:symlink`.** `deploy:assets-build`, `deploy:http-auth`,
+  `deploy:db-backup`, puis `deploy:language-update`. Le build, long et local, échoue avant
+  toute écriture sur le serveur. Les traductions chargent Gravity Forms sur la base en ligne :
+  elles passent après la sauvegarde.
 - **Ordre des accroches avant `deploy`.** Deployer empile les `before()` en tête de liste :
   `roles:check` est donc déclarée avant `build:check` pour passer après elle. De même,
   avant `deploy:symlink`, `deploy:http-auth` est déclarée après `deploy:db-backup` et passe
@@ -1236,7 +1383,7 @@ php tests/run.php rsync roles  # seulement tests/unit/rsync.test.php et roles.te
 
 Toutes les fonctions et tâches du recipe ont des tests unitaires, rangés par domaine dans
 `tests/unit/` : rôles, réécriture d'URLs, multisite, base et collations, rsync, sauvegardes, état et
-répertoires de travail, environnements et questions, `build:check`, WP-CLI, uploads, authentification HTTP, déclarations
+répertoires de travail, environnements et questions, `build:check`, WP-CLI, uploads, authentification HTTP, build des assets, traductions, déclarations
 (options, défauts, points d'accroche) et scénarios des quatre tâches de transfert. Ils chargent le vrai
 Deployer et le recipe entier ; seules les commandes shell sont interceptées et vérifiées comme chaînes,
 et exécutées pour de vrai quand c'est local et sans risque (rsync 3, gzip, grep, git entre dossiers
