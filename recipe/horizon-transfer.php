@@ -43,6 +43,11 @@
 |  - chaque `dep deploy` dumpe la base juste avant la bascule du symlink, dans le
 |    même dossier, en ne gardant que les {{transfer_backup_keep}} derniers dumps de
 |    déploiement (`dep db:backup <hôte>` pour en faire un à la main) ;
+|  - sur activation seulement (assets_build, language_update), chaque `dep deploy`
+|    builde les assets du thème en local et les envoie dans la release
+|    (npm:install-and-build), puis met à jour les traductions (deploy:language), avant
+|    la bascule. Ces deux tâches ne sont jamais accrochées directement : un projet qui
+|    les définit et les accroche lui-même garde son comportement ;
 |  - tous les fichiers temporaires vivent dans un répertoire de travail unique par
 |    environnement, supprimé en fin de tâche et via fail() en cas d'échec.
 |
@@ -60,7 +65,7 @@ use Symfony\Component\Console\Output\OutputInterface;
 // donc la redéclaration est fatale avant même qu'un `if (defined(...)) return;`
 // n'ait pu s'exécuter. La constante ci-dessous sert donc de marqueur de version,
 // utile pour tester la présence du recipe depuis un deploy.php.
-define('HORIZON_TRANSFER_RECIPE', '1.13.0');
+define('HORIZON_TRANSFER_RECIPE', '1.14.0');
 
 /*
 |--------------------------------------------------------------------------
@@ -6116,6 +6121,580 @@ task('deploy:http-auth', static function (): void {
     }
 })->hidden();
 
+/*
+|--------------------------------------------------------------------------
+| Build des assets et traductions : npm:install-and-build, deploy:language
+|--------------------------------------------------------------------------
+|
+| Les deux tâches existent depuis longtemps dans le deploy.php de chaque projet, sous ces
+| noms, avec leur propre accroche. Le recipe les déclare sous les mêmes noms, mais ne les
+| accroche JAMAIS directement : deux `before()` vers la même tâche la lanceraient deux fois
+| (Task::addBefore() ne dédoublonne pas). Les accroches posées par le recipe visent deux
+| tâches cachées, deploy:assets-build et deploy:language-update, inertes tant que
+| assets_build ou language_update ne valent pas true. Une redéfinition par un projet
+| remplace seulement le corps de la tâche (même objet Task) : un projet non migré garde
+| donc exactement son comportement.
+|
+*/
+
+// Build des assets du thème sur la machine qui déploie, puis envoi dans la release, avant
+// deploy:symlink. Désactivé par défaut : le projet l'active après avoir retiré sa propre
+// tâche npm:install-and-build et son accroche.
+set('assets_build', false);
+
+// Dossier du thème qui contient package.json, relatif à la racine du projet.
+set('assets_build_path', static fn(): string => has('theme') ? 'web/app/themes/{{theme}}' : '');
+
+// Non définies par défaut (détection) :
+//   assets_build_install  commande d'installation ('' : aucune), déduite du lockfile ;
+//   assets_build_script   script de package.json ('' : build déjà fait, seulement vérifié) ;
+//   assets_build_dir      dossier du build, relatif au thème (défaut public/build, puis
+//                         build, dist ou static/app/dist s'il est le seul à porter un manifeste).
+
+// Manifestes dont l'un doit exister dans le dossier du build. [] : aucun exigé.
+set('assets_build_manifests', ['manifest.json', '.vite/manifest.json', 'mix-manifest.json']);
+
+// Délai maximal de l'installation, puis du build, en secondes.
+set('assets_build_timeout', 900);
+
+// Droits 755 (dossiers) et 644 (fichiers) sur le build extrait dans la release.
+set('assets_build_chmod', true);
+
+// Traductions du cœur, des extensions et de Gravity Forms dans la release, avant
+// deploy:symlink. Désactivé par défaut, pour la même raison que assets_build.
+set('language_update', false);
+
+// Locales à installer. [] : langue du site lue par WP-CLI (language core list --status=active).
+set('language_update_locales', []);
+
+/**
+ * Tâche qui accroche $name dans l'arbre de `deploy` (avant, après ou dans un groupe), ou null.
+ * Parcours en lecture seule : ScriptManager::getTasks() modifierait les sélecteurs des tâches.
+ */
+function transferDeployHook(string $name): ?string
+{
+    $tasks = Deployer::get()->tasks;
+
+    if (!$tasks->has('deploy')) {
+        return null;
+    }
+
+    $seen = [];
+    $walk = static function (string $parent) use (&$walk, &$seen, $tasks, $name): ?string {
+        if (isset($seen[$parent]) || !$tasks->has($parent)) {
+            return null;
+        }
+
+        $seen[$parent] = true;
+        $task = $tasks->get($parent);
+        $children = array_merge(
+            $task->getBefore(),
+            $task instanceof \Deployer\Task\GroupTask ? $task->getGroup() : [],
+            $task->getAfter(),
+        );
+
+        foreach ($children as $child) {
+            if ($child === $name) {
+                return $parent;
+            }
+
+            if (($found = $walk($child)) !== null) {
+                return $found;
+            }
+        }
+
+        return null;
+    };
+
+    return $walk('deploy');
+}
+
+/**
+ * Dossier du thème : chemin relatif à la racine du projet et chemin local absolu.
+ *
+ * @return array{0: string, 1: string}
+ */
+function assetsBuildTheme(): array
+{
+    $path = rtrim(parse((string) get('assets_build_path')), '/');
+
+    if ($path === '') {
+        throw error("Thème inconnu : définir set('theme', '<dossier du thème>') dans deploy.php, ou set('assets_build_path', '<dossier qui contient package.json>').");
+    }
+
+    assetsBuildCheckRelative($path, 'assets_build_path');
+    $dir = transferProjectRoot() . '/' . $path;
+
+    if (!is_file("$dir/package.json")) {
+        throw error("Pas de package.json dans $path : vérifier la clé theme (ou assets_build_path).");
+    }
+
+    return [$path, $dir];
+}
+
+/** Refuse un chemin absolu, vide ou qui remonte : il servirait à écrire dans la release. */
+function assetsBuildCheckRelative(string $path, string $key): void
+{
+    if ($path === '' || $path[0] === '/' || in_array('..', explode('/', $path), true) || trim($path, './') === '') {
+        throw error("Chemin « $path » refusé pour $key : un dossier relatif, sans « .. », est attendu.");
+    }
+}
+
+/**
+ * Gestionnaire de paquets d'après le lockfile du thème : [gestionnaire, lockfile ou null].
+ *
+ * @return array{0: string, 1: ?string}
+ */
+function assetsBuildPackageManager(string $dir): array
+{
+    $found = [];
+
+    foreach (['package-lock.json' => 'npm', 'yarn.lock' => 'yarn', 'pnpm-lock.yaml' => 'pnpm'] as $file => $manager) {
+        if (is_file("$dir/$file")) {
+            $found[$file] = $manager;
+        }
+    }
+
+    if ($found === []) {
+        return ['npm', null];
+    }
+
+    $lockfile = (string) array_key_first($found);
+
+    if (count($found) > 1) {
+        warning(sprintf('Plusieurs lockfiles dans le thème (%s) : %s retenu.', implode(', ', array_keys($found)), $lockfile));
+    }
+
+    return [$found[$lockfile], $lockfile];
+}
+
+/** Commande d'installation : assets_build_install si défini, sinon d'après le lockfile. */
+function assetsBuildInstallCommand(string $manager, ?string $lockfile): string
+{
+    if (has('assets_build_install')) {
+        return trim((string) get('assets_build_install'));
+    }
+
+    if ($manager === 'yarn') {
+        return 'yarn install --frozen-lockfile';
+    }
+
+    if ($manager === 'pnpm') {
+        return 'pnpm install --frozen-lockfile';
+    }
+
+    // Sans lockfile, `npm ci` refuse de tourner.
+    return $lockfile === null ? 'npm install --no-audit --no-fund' : 'npm ci --no-audit --no-fund';
+}
+
+/** Script de build : assets_build_script si défini, sinon build:production, production ou build. */
+function assetsBuildScript(string $dir): string
+{
+    if (has('assets_build_script')) {
+        return trim((string) get('assets_build_script'));
+    }
+
+    $package = json_decode((string) file_get_contents("$dir/package.json"), true);
+
+    if (!is_array($package)) {
+        throw error("package.json du thème illisible (JSON invalide).");
+    }
+
+    $scripts = isset($package['scripts']) && is_array($package['scripts']) ? $package['scripts'] : [];
+
+    foreach (['build:production', 'production', 'build'] as $script) {
+        if (isset($scripts[$script])) {
+            return $script;
+        }
+    }
+
+    throw error("Aucun script build:production, production ni build dans package.json : régler set('assets_build_script', '<script>'), ou '' si le build est déjà fait.");
+}
+
+/**
+ * Manifeste trouvé dans un dossier de build, '' si aucun n'est exigé, null si le dossier est
+ * absent, vide ou sans manifeste.
+ */
+function assetsBuildManifest(string $dir): ?string
+{
+    if (!is_dir($dir) || array_diff((array) scandir($dir), ['.', '..']) === []) {
+        return null;
+    }
+
+    $manifests = (array) get('assets_build_manifests');
+
+    if ($manifests === []) {
+        return '';
+    }
+
+    foreach ($manifests as $manifest) {
+        if (is_file("$dir/$manifest")) {
+            return (string) $manifest;
+        }
+    }
+
+    return null;
+}
+
+/**
+ * Dossier du build, relatif au thème, lu APRÈS le build : assets_build_dir s'il est défini
+ * (pas de recherche), sinon public/build s'il existe, sinon le seul de build, dist et
+ * static/app/dist à porter un manifeste. Le garde-fou (dossier non vide, manifeste)
+ * s'applique dans tous les cas, avant toute écriture sur le serveur.
+ */
+function assetsBuildDir(string $themeDir): string
+{
+    $hint = "régler set('assets_build_dir', '<dossier du build, relatif au thème>')";
+
+    if (has('assets_build_dir')) {
+        $dir = rtrim(parse((string) get('assets_build_dir')), '/');
+        assetsBuildCheckRelative($dir, 'assets_build_dir');
+    } elseif (is_dir("$themeDir/public/build")) {
+        $dir = 'public/build';
+    } else {
+        $found = array_values(array_filter(['build', 'dist', 'static/app/dist'], static fn(string $candidate): bool => assetsBuildManifest("$themeDir/$candidate") !== null));
+
+        if (count($found) !== 1) {
+            throw error($found === []
+                ? "Dossier du build introuvable : ni public/build, ni build, dist ou static/app/dist avec un manifeste. Rien n'a été envoyé ; $hint."
+                : sprintf("Plusieurs dossiers de build possibles (%s). Rien n'a été envoyé ; %s.", implode(', ', $found), $hint));
+        }
+
+        $dir = $found[0];
+    }
+
+    if (!is_dir("$themeDir/$dir") || array_diff((array) scandir("$themeDir/$dir"), ['.', '..']) === []) {
+        throw error("Dossier du build $dir absent ou vide après le build. Rien n'a été envoyé ; vérifier le script de build ou $hint.");
+    }
+
+    if (assetsBuildManifest("$themeDir/$dir") === null) {
+        throw error(sprintf(
+            "Aucun manifeste (%s) dans le dossier du build %s : build incomplet ou mauvais dossier. Rien n'a été envoyé ; %s, ou set('assets_build_manifests', []) pour ne pas en exiger.",
+            implode(', ', (array) get('assets_build_manifests')),
+            $dir,
+            $hint,
+        ));
+    }
+
+    return $dir;
+}
+
+/**
+ * Script shell d'une étape longue (installation, build) : la commande tourne en tâche de
+ * fond, sa sortie complète va dans $log, et une ligne d'état est rafraîchie chaque seconde
+ * sur {{transfer_progress_tty}} (descripteur 3, voir transferProgressTtyOpen()) : temps
+ * écoulé, compteur éventuel, puis dernière ligne non vide de la sortie de l'outil (le
+ * pourcentage de webpack, l'étape de Vite). Le journal est relu à chaque tour (tail sur
+ * un fichier) : aucun pipe ne bufferise la sortie de l'outil. Sans terminal, une ligne
+ * toutes les 15 secondes. Le code de sortie de la commande est propagé (wait).
+ */
+function assetsBuildStepScript(string $cwd, string $command, string $log, string $label, bool $countPackages): string
+{
+    $counter = $countPackages
+        ? '        dep_status="$(ls -A node_modules 2>/dev/null | wc -l | tr -d \' \') paquets  $dep_status"'
+        : '';
+
+    return strtr(
+        <<<'SH'
+        set -o pipefail
+        cd :CWD: || exit 1
+        :TTY_OPEN:
+        dep_esc=$(printf '\033')
+        dep_start=$(date +%s)
+        dep_next=15
+        ( :COMMAND: ) </dev/null >:LOG: 2>&1 &
+        dep_pid=$!
+        while kill -0 "$dep_pid" 2>/dev/null; do
+            dep_s=$(( $(date +%s) - dep_start ))
+            dep_status=$(tail -c 2048 :LOG: 2>/dev/null | tr '\r' '\n' | sed "s/${dep_esc}\[[0-9;?]*[A-Za-z]//g" | grep -v '^[[:space:]]*$' | tail -n 1 | cut -c 1-70)
+        :COUNTER:
+            dep_time=$(printf '%d:%02d' $((dep_s / 60)) $((dep_s % 60)))
+            if [ -n "$dep_tty" ]; then
+                printf '\r      … %s %s  %s\033[K' :LABEL: "$dep_time" "$dep_status" >&3
+            elif [ "$dep_s" -ge "$dep_next" ]; then
+                dep_next=$((dep_s + 15))
+                printf '   … %s %s  %s\n' :LABEL: "$dep_time" "$dep_status"
+            fi
+            sleep 1
+        done
+        wait "$dep_pid"
+        dep_rc=$?
+        :TTY_CLOSE:
+        exit "$dep_rc"
+        SH,
+        [
+            ':CWD:' => escapeshellarg($cwd),
+            ':TTY_OPEN:' => transferProgressTtyOpen(),
+            ':TTY_CLOSE:' => transferProgressTtyClose(),
+            ':COMMAND:' => $command,
+            ':LOG:' => escapeshellarg($log),
+            ':LABEL:' => escapeshellarg($label),
+            ':COUNTER:' => $counter,
+        ],
+    );
+}
+
+/**
+ * Lance une étape longue en local (voir assetsBuildStepScript()). En cas d'échec, la sortie
+ * complète de l'outil est affichée, puis la tâche échoue. Le journal est supprimé dans tous
+ * les cas.
+ */
+function assetsBuildStep(string $cwd, string $command, string $label, bool $countPackages = false): void
+{
+    $log = (string) tempnam(sys_get_temp_dir(), 'horizon-assets-');
+    $start = microtime(true);
+
+    try {
+        $script = assetsBuildStepScript($cwd, $command, $log, $label, $countPackages);
+
+        try {
+            transferExec(true, $script, ['timeout' => (int) get('assets_build_timeout'), 'real_time_output' => true]);
+        } catch (\Throwable $e) {
+            $output = is_file($log) ? (string) file_get_contents($log) : '';
+            output()->writeln("Sortie complète de « $command » :");
+            output()->writeln($output === '' ? '(aucune sortie)' : rtrim($output), OutputInterface::OUTPUT_RAW);
+
+            throw error("$label en échec (« $command », dans $cwd) : sortie complète ci-dessus.");
+        }
+
+        $seconds = (int) round(microtime(true) - $start);
+        info(sprintf('   ✓ %s en %d:%02d', $label, intdiv($seconds, 60), $seconds % 60));
+    } finally {
+        if (is_file($log)) {
+            unlink($log);
+        }
+    }
+}
+
+/**
+ * Corps de npm:install-and-build : installation et build en local (dans le conteneur DDEV
+ * sous `ddev deployer`), contrôle du dossier du build, archive vérifiée par `tar -tzf`, envoi
+ * par rsync avec progression, extraction dans {{release_path}}, droits. L'archive locale est
+ * supprimée dans tous les cas.
+ */
+function assetsBuildRun(Host $host): void
+{
+    [$themePath, $themeDir] = assetsBuildTheme();
+    [$manager, $lockfile] = assetsBuildPackageManager($themeDir);
+    $install = assetsBuildInstallCommand($manager, $lockfile);
+    $script = assetsBuildScript($themeDir);
+
+    if ($install !== '') {
+        if ($lockfile === null && !has('assets_build_install')) {
+            warning("Aucun lockfile dans $themePath : `npm install` résout les versions à nouveau.");
+        }
+
+        info("📦 Installation des dépendances du thème ($install)...");
+        assetsBuildStep($themeDir, $install, 'installation', true);
+    }
+
+    if ($script !== '') {
+        $command = "$manager run " . escapeshellarg($script);
+        info("🛠️  Build des assets ($command)...");
+        assetsBuildStep($themeDir, $command, 'build', false);
+    } else {
+        info('🛠️  Build déjà fait (assets_build_script vide) : seulement vérifié.');
+    }
+
+    // Avant toute écriture sur le serveur : dossier présent, non vide, avec un manifeste.
+    $buildDir = assetsBuildDir($themeDir);
+    $localTmp = parse((string) get('transfer_local_tmp_dir'));
+    $archive = sprintf('%s/assets-%s-%s.tar.gz', $localTmp, preg_replace('/[^A-Za-z0-9_.-]/', '-', $host->getAlias()), date('Ymd-His'));
+    $remoteDir = transferResolvePath($host, '{{release_path}}') . "/$themePath/$buildDir";
+    $remoteArchive = $remoteDir . '/' . basename($archive);
+
+    try {
+        transferExec(true, sprintf(
+            'mkdir -p %s && tar -czf %s -C %s . && tar -tzf %s > /dev/null',
+            escapeshellarg($localTmp),
+            escapeshellarg($archive),
+            escapeshellarg("$themeDir/$buildDir"),
+            escapeshellarg($archive),
+        ));
+
+        info(sprintf('📤 Envoi du build (%s/%s, %s)...', $themePath, $buildDir, transferSize(null, $archive)));
+        transferRun($host, 'mkdir -p ' . escapeshellarg($remoteDir));
+        transferRsync(null, $archive, $host, $remoteArchive);
+
+        $chmod = get('assets_build_chmod')
+            ? sprintf(
+                ' && find %1$s -type d -exec chmod 755 {} + && find %1$s -type f -exec chmod 644 {} +',
+                escapeshellarg($remoteDir),
+            )
+            : '';
+        transferRun($host, sprintf(
+            'cd %s && { tar -xzf %s; dep_rc=$?; rm -f %s; [ "$dep_rc" -eq 0 ]; }%s',
+            escapeshellarg($remoteDir),
+            escapeshellarg(basename($archive)),
+            escapeshellarg(basename($archive)),
+            $chmod,
+        ));
+    } finally {
+        if (is_file($archive)) {
+            unlink($archive);
+        }
+    }
+
+    info("✅ Assets du thème envoyés dans la release ($themePath/$buildDir).");
+}
+
+desc('Builde les assets du thème en local (dépendances d\'après le lockfile, script build:production, production ou build), puis les envoie dans la release. Lancée par dep deploy avec assets_build: true');
+task('npm:install-and-build', static function (): void {
+    assetsBuildRun(currentHost());
+});
+
+// Variante branchée sur le déploiement : ne fait rien sans assets_build, ni si le deploy.php
+// accroche déjà npm:install-and-build (projet non migré qui l'aurait activée), pour ne
+// jamais builder deux fois.
+task('deploy:assets-build', static function (): void {
+    if (!get('assets_build')) {
+        return;
+    }
+
+    if (($hook = transferDeployHook('npm:install-and-build')) !== null) {
+        warning("npm:install-and-build est déjà accrochée à « $hook » par le deploy.php : le recipe ne la relance pas. Retirer cette accroche pour laisser le recipe la lancer.");
+
+        return;
+    }
+
+    if (!get('build_check')) {
+        warning('build_check est désactivé : rien ne garantit que le code local, d\'où sont buildés les assets, est celui de la release.');
+    }
+
+    invoke('npm:install-and-build');
+})->hidden();
+
+/** Locale WordPress plausible (fr_FR, de_DE_formal, pt_PT_ao90, fi). */
+function languageUpdateIsLocale(string $value): bool
+{
+    return preg_match('/^[a-z]{2,3}(_[A-Z]{2})?(_[a-z0-9]+)?$/', $value) === 1;
+}
+
+/**
+ * Locales à installer : language_update_locales si non vide, sinon les langues actives du
+ * site lues par WP-CLI dans le répertoire courant (sans charger extensions ni thème).
+ * en_US, langue native de WordPress, n'a rien à installer. À appeler dans un within().
+ *
+ * @return string[]
+ */
+function languageUpdateLocales(): array
+{
+    $locales = (array) get('language_update_locales');
+
+    if ($locales === []) {
+        $output = transferExec(false, '{{bin/wp}} language core list --status=active --field=language --skip-plugins --skip-themes');
+        $locales = preg_split('/\R/', trim($output)) ?: [];
+    }
+
+    $valid = [];
+
+    foreach ($locales as $locale) {
+        $locale = trim((string) $locale);
+
+        if ($locale !== 'en_US' && languageUpdateIsLocale($locale) && !in_array($locale, $valid, true)) {
+            $valid[] = $locale;
+        }
+    }
+
+    return $valid;
+}
+
+/**
+ * Commandes WP-CLI (sans le binaire) qui installent et mettent à jour les traductions.
+ *
+ * @param string[] $locales
+ * @return string[]
+ */
+function languageUpdateCommands(array $locales, bool $gravityForms): array
+{
+    $commands = [];
+
+    foreach ($locales as $locale) {
+        $commands[] = 'language core install ' . escapeshellarg($locale) . ' --skip-plugins --skip-themes';
+    }
+
+    $commands[] = 'language core update --skip-plugins --skip-themes';
+
+    foreach ($locales as $locale) {
+        $commands[] = 'language plugin install --all ' . escapeshellarg($locale) . ' --skip-plugins --skip-themes';
+    }
+
+    $commands[] = 'language plugin update --all --skip-plugins --skip-themes';
+
+    // Gravity Forms tire ses traductions de TranslationsPress, pas de wordpress.org : son
+    // installeur demande l'extension chargée, donc sans --skip-plugins.
+    if ($gravityForms) {
+        $commands[] = 'eval \'if (class_exists("GFForms")) { GFForms::install_translations(); }\' --skip-themes';
+    }
+
+    return $commands;
+}
+
+/**
+ * Corps de deploy:language, dans {{release_or_current_path}} : la nouvelle release pendant un
+ * déploiement, la release en ligne à la main. Chaque échec n'est qu'un avertissement : la
+ * release garde les traductions déjà présentes (web/app/languages est d'ordinaire partagé).
+ */
+function languageUpdateRun(): void
+{
+    within('{{release_or_current_path}}', static function (): void {
+        if (!test('{{bin/wp}} core is-installed --skip-plugins --skip-themes 2>/dev/null')) {
+            warning('WordPress n\'est pas installé sur cet hôte : traductions ignorées.');
+
+            return;
+        }
+
+        try {
+            $locales = languageUpdateLocales();
+        } catch (\Throwable $e) {
+            warning('Traductions : langue du site illisible (' . $e->getMessage() . '), seules les mises à jour sont lancées.');
+            $locales = [];
+        }
+
+        $gravityForms = test('{{bin/wp}} plugin is-active gravityforms --skip-plugins --skip-themes 2>/dev/null');
+        $failed = 0;
+
+        foreach (languageUpdateCommands($locales, $gravityForms) as $command) {
+            try {
+                transferExec(false, "{{bin/wp}} $command", ['timeout' => 900]);
+            } catch (\Throwable $e) {
+                $failed++;
+                warning("Traductions : « $command » en échec (" . trim($e->getMessage()) . ').');
+            }
+        }
+
+        $what = ($locales === [] ? 'mises à jour' : 'installées et mises à jour (' . implode(', ', $locales) . ')')
+            . ($gravityForms ? ', Gravity Forms compris' : '');
+
+        if ($failed === 0) {
+            info("🌐 Traductions $what.");
+        } else {
+            warning("Traductions $what, avec $failed commande(s) en échec : le déploiement continue.");
+        }
+    });
+}
+
+desc('Installe et met à jour les traductions du cœur, des extensions et de Gravity Forms (langue du site, ou language_update_locales). Lancée par dep deploy avec language_update: true, également lançable à la main');
+task('deploy:language', static function (): void {
+    languageUpdateRun();
+});
+
+// Variante branchée sur le déploiement, inerte sans language_update ou si le deploy.php
+// accroche déjà deploy:language.
+task('deploy:language-update', static function (): void {
+    if (!get('language_update')) {
+        return;
+    }
+
+    if (($hook = transferDeployHook('deploy:language')) !== null) {
+        warning("deploy:language est déjà accrochée à « $hook » par le deploy.php : le recipe ne la relance pas. Retirer cette accroche pour laisser le recipe la lancer.");
+
+        return;
+    }
+
+    invoke('deploy:language');
+})->hidden();
+
 // deploy:success et non deploy:symlink : la question ne doit pas être posée tant que le
 // verrou de déploiement est tenu, un Ctrl-C dessus laisserait le projet verrouillé.
 // deploy:unlock est écarté pour une autre raison — c'est la commande qu'on lance à la
@@ -6139,12 +6718,18 @@ if (Deployer::get()->tasks->has('deploy')) {
 // wp:update-db n'ont tourné. Aucune question n'est posée, le verrou tenu ne pose donc pas
 // de problème ; un échec d'export interrompt le déploiement avant la bascule.
 if (Deployer::get()->tasks->has('deploy:symlink')) {
+    // Déclarée en premier, donc lancée en dernier : les traductions chargent la nouvelle
+    // release (et Gravity Forms) sur la base en ligne, une fois celle-ci sauvegardée.
+    before('deploy:symlink', 'deploy:language-update');
     before('deploy:symlink', 'deploy:db-backup');
     // Un échec de la réinjection interrompt le déploiement avant la bascule : mettre en
     // ligne une préproduction sans protection serait une régression silencieuse.
     // Les `before` s'empilent en tête (array_unshift) : deploy:http-auth, déclarée après
     // deploy:db-backup, passe donc AVANT elle.
     before('deploy:symlink', 'deploy:http-auth');
+    // Déclarée en dernier, donc lancée en premier : le build, long et local, échoue avant
+    // toute autre écriture sur le serveur.
+    before('deploy:symlink', 'deploy:assets-build');
 }
 
 // En cas d'échec, on supprime les répertoires temporaires de tous les environnements.
