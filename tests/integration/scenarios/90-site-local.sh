@@ -33,7 +33,7 @@ log "db:pull production : hôte sans réglage, site par défaut"
 reset_b
 HDR_LOCAL_DB=local_b dep_run 'y\ny\n' db:pull production
 assert_success
-assert_not_contains "$OUT" "Site local :" "aucun message nouveau"
+assert_contains "$OUT" "ne déclare pas transfer_local_env) : base local, URL http://local.test" "site par défaut annoncé"
 assert_eq "$(marker local)" production "base par défaut importée"
 assert_eq "$(marker local-b)" site-b "base B intacte"
 

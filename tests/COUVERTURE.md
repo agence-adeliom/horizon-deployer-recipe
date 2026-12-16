@@ -60,7 +60,7 @@ Deux suites complémentaires :
 | `transferSelectEnvs` | `environnements` | Sélecteur d'hôtes de la ligne de commande | `30-db-push` (sélecteur = destination, `--from` exigé en `-n`), `31` (sélecteur requis, comme le dit le README) |
 | `transferAskUploadsStrategy` | `environnements` | | `40-uploads-push` (question, option, option invalide) |
 | `transferSiteUrl` | `wp-cli` | `WP_HOME` et option `home` réels | `10`, `30` (`WP_HOME` réel) |
-| `transferCheckLocalSite`, `transferCreateDatabaseHint` | `site-local` (base ou URL inattendue, illisible, base absente, hors DDEV) | Base réellement absente | `90-site-local` |
+| `transferLocalConfigValue`, `transferHasLocalSites`, `transferCheckLocalSite`, `transferCreateDatabaseHint` | `site-local` (base ou URL inattendue, illisible, base absente, hors DDEV) | Base réellement absente | `90-site-local` |
 | `transferSearchReplaceSteps` | `search-replace` | | `10-db-pull`, `30-db-push` (deux passes, https → http) |
 | `transferDbRows` | `search-replace` | Requête réelle par `wp db query` | `60-roles`, `80-multisite` |
 | `transferMultisiteSites` | `multisite` | Tables `site`, `blogs`, `domain_mapping` réelles | `80-multisite` (sans `domain_mapping`) |
@@ -93,7 +93,7 @@ Deux suites complémentaires :
 | `transferPullMinimal` | `uploads` (rsync 3 réel en local : exclusions, plafond, volume annoncé) | rsync réel depuis le serveur, au travers de SSH | Non couvert |
 | `transferHumanBytes` | `rsync` | | Non couvert |
 | `transferProgressTtyOpen`, `transferProgressTtyClose` | `rsync` (terminal simulé par un fichier, terminal absent) | Vrai terminal sous `ddev` | Non couvert (pas de terminal) |
-| `transferLocalUploads` | `site-local` (extraction réelle dans un dossier absent) | | `90-site-local` |
+| `transferLocalUploads`, `transferWarnDefaultUploads` | `site-local` (extraction réelle dans un dossier absent) | | `90-site-local` |
 | `transferUploadsPath` | `uploads` (liens réels en local) | `readlink -f` absent (repli `pwd -P`) | `20`, `40` (liens `current` et `shared` réels ; pas le repli `pwd -P`) |
 | `transferFile` | `rsync` | Deux serveurs distincts | `30-db-push` (même serveur, serveurs distincts) |
 | `transferDbSchemaVersions` | `wp-cli` | `wp eval` réel | `50-deploy` |

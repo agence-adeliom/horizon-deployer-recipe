@@ -172,8 +172,9 @@ La question porte sur un fichier local, et n'exige donc aucune lecture du serveu
 posée avant toute connexion utile, ce qui permet de réextraire une archive déjà téléchargée
 même si le serveur est injoignable.
 
-Un fichier d'un autre hôte au nom voisin n'est jamais proposé : `db-prod-b-<date>.sql.gz`
-appartient à `prod-b`, pas à `prod`.
+Un fichier d'un autre hôte au nom voisin n'est pas proposé : `db-prod-b-<date>.sql.gz`
+appartient à `prod-b`, pas à `prod`. La date dans le nom sert de repère : un fichier renommé
+sans elle (`db-prod-b.sql.gz`) n'est pas reconnu.
 
 Le fichier retenu est le plus récent par date de modification, et non par l'horodatage de son
 nom, qui ne survit pas à une copie. `set('transfer_reuse_window', 0)` désactive la
@@ -1327,6 +1328,10 @@ ces clés, et un hôte qui ne les déclare pas garde le site local par défaut.
 - Une configuration qui laisse les variables d'environnement l'emporter sur le `.env`, y
   compris en ligne de commande. C'est le cas de Bedrock (`Dotenv::createImmutable()`). Un
   `DATABASE_URL` dans le `.env` l'emporte en revanche sur `DB_NAME`.
+- Une base par site, jamais une base partagée entre deux préfixes : l'export contient toute la
+  base, donc les tables des deux sites.
+- Des variables transmises jusqu'à WP-CLI. Si `dep` tourne hors du conteneur avec
+  `bin/wp_local` à `ddev exec wp`, elles n'y entrent pas et la tâche s'arrête.
 - Une base déjà créée, que le recipe ne crée jamais. Sous DDEV, une fois par base :
 
   ```bash
@@ -1338,9 +1343,14 @@ ces clés, et un hôte qui ne les déclare pas garde le site local par défaut.
 
 **Contrôle avant écriture.** Avec `transfer_local_env`, `db:pull` affiche la base et l'URL que
 WP-CLI lit réellement avant de proposer l'import, et `db:push` avant d'exporter le site local.
-Si `DB_NAME` ou `WP_HOME` diffère de la valeur déclarée, ou si la base ne répond pas, la tâche
-s'arrête sans toucher à aucune base. Déclarer toujours `DB_NAME` : sans lui, la base visée est
-celle par défaut, et un avertissement le signale.
+Si une valeur déclarée (`DB_NAME`, `DB_HOST`, `DB_PREFIX`, `WP_HOME`, `DOMAIN_CURRENT_SITE`)
+diffère de la valeur lue, ou si la base ne répond pas, la tâche s'arrête sans toucher à aucune
+base.
+
+Déclarer toujours `DB_NAME`, `WP_HOME` et `transfer_local_uploads_path` (au besoin avec le
+dossier par défaut, si le partage est voulu) : un avertissement signale chaque oubli. Pour un
+multisite, ajouter `DOMAIN_CURRENT_SITE`. Dès qu'un hôte déclare `transfer_local_env`, `db:pull`
+et `db:push` annoncent aussi la base visée pour les hôtes qui ne le déclarent pas.
 
 Les valeurs apparaissent dans les commandes proposées et avec `-vvv` : ne pas y mettre de mot
 de passe. Elles sont prises telles quelles, les `{{placeholders}}` de Deployer sont refusés.

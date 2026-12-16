@@ -284,7 +284,7 @@ cas('transferLocalUploads : dossier de l\'hôte, sinon uploads_path', static fun
     transferUseLocalSite(hote('marque-b', array('transfer_local_uploads_path' => 'web/app/uploads-marque-b/')));
     verifie('dossier de l\'hôte, sans slash final', transferLocalUploads(), 'web/app/uploads-marque-b');
 
-    foreach (array('/tmp/x', 'web/../../x', '..', '/') as $chemin) {
+    foreach (array('/tmp/x', 'web/../../x', '..', '/', '.', './', './.') as $chemin) {
         transferUseLocalSite(hote('marque-b', array('transfer_local_uploads_path' => $chemin)));
         leve($chemin, static function (): void {
             transferLocalUploads();
@@ -370,4 +370,87 @@ cas('uploads:push entre deux hôtes distants : dossier local ignoré', static fu
     entree(array('from' => $a->getAlias(), 'to' => $b->getAlias(), 'strategy' => 'merge'));
     tache('uploads:push', $b);
     aucuneCommande('dossier de la marque jamais utilisé', '/uploads-marque-b/');
+});
+
+cas('db:pull : hôte sans variables à côté d\'un hôte qui en a, site par défaut annoncé avant la question', static function (): void {
+    list($a) = siteLocalMarques('db');
+    entree(array(), true, array('n'));
+    tache('db:pull', $a);
+    $sortie = sortie();
+    $annonce = 'Site local par défaut (« ' . $a->getAlias() . ' » ne déclare pas transfer_local_env) : base db, URL https://marque-a.ddev.site';
+    contient('annonce', $sortie, $annonce);
+    vrai('avant la question', strpos($sortie, $annonce) < strpos($sortie, 'Vider la base de données LOCALE'));
+    aucuneCommande('aucune sonde', '/db query .SELECT 1/');
+});
+
+cas('db:push depuis le local : hôte sans variables, site par défaut annoncé avant la confirmation', static function (): void {
+    list($a) = siteLocalMarques('db');
+    entree(array('from' => 'local', 'to' => $a->getAlias()), true, array('n'));
+    tache('db:push', Suite::$courant);
+    $sortie = sortie();
+    contient('annonce', $sortie, ') : base db, URL https://marque-a.ddev.site');
+    vrai('avant la question', strpos($sortie, 'Site local par défaut') < strpos($sortie, 'Écraser les données'));
+});
+
+cas('transferCheckLocalSite : aucun hôte ne déclare de variables, rien', static function (): void {
+    foreach (Deployer::get()->hosts as $hote) {
+        $hote->set('transfer_local_env', array());
+    }
+    transferUseLocalSite(hote('marque-a'));
+    transferCheckLocalSite();
+    verifie('aucune commande', Shell::commandes(), array());
+    verifie('aucune sortie', sortie(), '');
+});
+
+cas('transferCheckLocalSite : serveur, préfixe et domaine du réseau comparés s\'ils sont déclarés', static function (): void {
+    $essais = array(
+        'DB_HOST' => array('DB_HOST', 'db-b', 'db'),
+        'DB_PREFIX' => array('table_prefix', 'b_', 'wp_'),
+        'DOMAIN_CURRENT_SITE' => array('DOMAIN_CURRENT_SITE', 'marque-b.ddev.site', 'marque-a.ddev.site'),
+    );
+
+    foreach ($essais as $variable => $essai) {
+        foreach (array(true, false) as $conforme) {
+            Shell::reinitialiser();
+            siteLocalLu('marque_b', 'https://marque-b.ddev.site', siteLocalVariables() + array($variable => $essai[1]));
+            Shell::quand('/config get ' . $essai[0] . ' /', $conforme ? $essai[1] : $essai[2], 'local');
+
+            if ($conforme) {
+                transferCheckLocalSite();
+                vrai("$variable conforme : base sondée", Shell::appel('/db query/') !== null);
+            } else {
+                leve("$variable différent : arrêt", static function (): void {
+                    transferCheckLocalSite();
+                }, \RuntimeException::class, $variable . ' vaut « ' . $essai[1] . ' »');
+                aucuneCommande("$variable différent : base jamais touchée", '/ db /');
+            }
+        }
+    }
+});
+
+cas('transferCheckLocalSite : WP_HOME non déclaré, avertissement', static function (): void {
+    siteLocalLu('marque_b', 'https://marque-a.ddev.site', array('DB_NAME' => 'marque_b'));
+    transferCheckLocalSite();
+    contient('URL par défaut nommée', sortie(), 'WP_HOME n\'est pas déclaré dans transfer_local_env : l\'URL locale utilisée est « https://marque-a.ddev.site ».');
+});
+
+cas('uploads : variables sans dossier local déclaré, avertissement', static function (): void {
+    $message = 'transfer_local_uploads_path n\'est pas déclaré pour « ';
+
+    foreach (array('uploads:pull' => array(), 'uploads:push' => array('from' => 'local', 'strategy' => 'mirror')) as $tache => $options) {
+        foreach (array('' => true, 'web/app/uploads' => false) as $dossier => $averti) {
+            Shell::reinitialiser();
+            list(, $b) = siteLocalMarques('marque_b', array('transfer_local_uploads_path' => $dossier));
+            Shell::quand('/^if \[ -d /', '+true');
+            Shell::quand('/find .* \| wc -l/', '12');
+            Shell::quand('/--dry-run/', '   → 2 fichier(s) à transférer, 0 à supprimer à la destination.');
+            entree($options + ($tache === 'uploads:push' ? array('to' => $b->getAlias()) : array()));
+            sortie();
+            tache($tache, $b);
+            $sortie = sortie();
+            $averti
+                ? contient("$tache : averti", $sortie, $message . $b->getAlias() . ' » : dossier local web/app/uploads')
+                : absent("$tache : partage voulu, silence", $sortie, $message);
+        }
+    }
 });

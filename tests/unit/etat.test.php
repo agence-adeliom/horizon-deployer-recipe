@@ -175,6 +175,8 @@ cas('transferReuseLocalArchive : jamais le fichier d\'un hôte au nom voisin', s
         $motif = sprintf($forme, 'prod-*');
 
         etatArchive(sprintf($forme, 'prod-b-20261216-120000'), 60);
+        etatArchive(sprintf($forme, 'prod-b-20261216-120000-copie'), 50);
+        etatArchive(sprintf($forme, 'prod-b-20261216-120000 2'), 40);
         entree(array(), true, array('y'));
         verifie("$forme : dump de prod-b ignoré pour prod", transferReuseLocalArchive($motif, 'Un fichier'), null);
         verifie("$forme : aucune question", sortie(), '');

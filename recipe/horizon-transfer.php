@@ -65,7 +65,7 @@ use Symfony\Component\Console\Output\OutputInterface;
 // donc la redéclaration est fatale avant même qu'un `if (defined(...)) return;`
 // n'ait pu s'exécuter. La constante ci-dessous sert donc de marqueur de version,
 // utile pour tester la présence du recipe depuis un deploy.php.
-define('HORIZON_TRANSFER_RECIPE', '1.14.0');
+define('HORIZON_TRANSFER_RECIPE', '1.15.0');
 
 /*
 |--------------------------------------------------------------------------
@@ -513,11 +513,11 @@ function transferTest(?Host $env, string $command): bool
  * Une variable statique suffit : elle ne sert qu'à l'intérieur d'une tâche, donc d'un
  * processus. Chaque tâche de transfert la fixe au début, ce qui efface celle d'avant.
  *
- * @return array{env: array<string, string>, uploads: string}
+ * @return array{host: string, env: array<string, string>, uploads: string}
  */
 function transferLocalSite(?array $site = null): array
 {
-    static $current = ['env' => [], 'uploads' => ''];
+    static $current = ['host' => '', 'env' => [], 'uploads' => ''];
 
     if ($site !== null) {
         $current = $site;
@@ -533,11 +533,12 @@ function transferLocalSite(?array $site = null): array
  */
 function transferUseLocalSite(?Host $host): void
 {
-    $site = ['env' => [], 'uploads' => ''];
+    $site = ['host' => '', 'env' => [], 'uploads' => ''];
 
     if ($host !== null) {
-        on($host, static function () use (&$site): void {
+        on($host, static function () use ($host, &$site): void {
             $site = [
+                'host' => $host->getAlias(),
                 'env' => transferValidateLocalEnv(get('transfer_local_env', [])),
                 'uploads' => trim((string) get('transfer_local_uploads_path', '')),
             ];
@@ -1393,7 +1394,7 @@ function transferReuseLocalArchive(string $pattern, string $subject): ?string
     $candidates = array_values(array_filter($candidates, static function (string $path) use ($before, $after): bool {
         $middle = substr(basename($path), strlen($before), -strlen($after));
 
-        return preg_match('/^.+-\d{8}-\d{6}$/', $middle) !== 1;
+        return preg_match('/^.+-\d{8}-\d{6}/', $middle) !== 1;
     }));
 
     if ($candidates === []) {
@@ -1619,35 +1620,87 @@ function transferSiteUrl(?Host $env): ?string
 }
 
 /**
+ * Valeur qu'une commande `wp config get` lit en local, ou chaîne vide avec la raison.
+ *
+ * @return array{0: string, 1: string} [valeur, message d'erreur]
+ */
+function transferLocalConfigValue(string $name): array
+{
+    try {
+        return [transferWpLastLine(transferWpRun(
+            null,
+            sprintf('%s config get %s --skip-plugins --skip-themes', transferWpBin(null), $name),
+        )), ''];
+    } catch (\Throwable $e) {
+        return ['', $e->getMessage()];
+    }
+}
+
+/**
+ * Vrai si un hôte au moins déclare {{transfer_local_env}} : le projet a plusieurs sites
+ * locaux, et un hôte sans cette clé vise celui par défaut.
+ */
+function transferHasLocalSites(): bool
+{
+    foreach (Deployer::get()->hosts as $host) {
+        if ($host->get('transfer_local_env', []) !== []) {
+            return true;
+        }
+    }
+
+    return false;
+}
+
+/**
  * Vérifie que WP-CLI vise bien le site local déclaré dans {{transfer_local_env}}, et
- * affiche la base et l'URL qu'il lit. Sans variables déclarées, ne fait rien.
+ * affiche la base et l'URL qu'il lit. À appeler avant toute écriture.
  *
  * Déclarer une variable ne garantit pas qu'elle soit lue : un DATABASE_URL du .env
- * l'emporte sur DB_NAME, et une configuration peut l'ignorer. Sans ce contrôle, l'import
- * viderait la base d'un autre site. À appeler avant toute écriture.
+ * l'emporte sur DB_NAME et DB_HOST, et une configuration peut l'ignorer. Sans ce contrôle,
+ * l'import viderait la base d'un autre site.
+ *
+ * Hôte sans variables : rien, sauf si un autre hôte en déclare. La clé a alors pu être
+ * oubliée, et le site par défaut est annoncé avant la question.
  */
 function transferCheckLocalSite(): void
 {
     $env = transferLocalEnv();
+    $shown = static fn(string $value): string => $value !== '' ? $value : 'illisible';
 
     if ($env === []) {
+        if (transferHasLocalSites()) {
+            info(sprintf(
+                '🎯 Site local par défaut (« %s » ne déclare pas transfer_local_env) : base <comment>%s</comment>, URL <comment>%s</comment>',
+                transferLocalSite()['host'],
+                $shown(transferLocalConfigValue('DB_NAME')[0]),
+                $shown(transferLocalConfigValue('WP_HOME')[0]),
+            ));
+        }
+
         return;
     }
 
-    $bin = transferWpBin(null);
+    // Tout ce qui désigne une base ou un site. DB_PREFIX se lit dans $table_prefix.
+    $names = [
+        'DB_NAME' => 'DB_NAME',
+        'DB_HOST' => 'DB_HOST',
+        'DB_PREFIX' => 'table_prefix',
+        'WP_HOME' => 'WP_HOME',
+        'DOMAIN_CURRENT_SITE' => 'DOMAIN_CURRENT_SITE',
+    ];
     $read = [];
 
-    foreach (['DB_NAME', 'WP_HOME'] as $name) {
-        $reason = '';
+    foreach ($names as $name => $setting) {
+        $declared = array_key_exists($name, $env);
 
-        try {
-            $read[$name] = transferWpLastLine(transferWpRun(null, "$bin config get $name --skip-plugins --skip-themes"));
-        } catch (\Throwable $e) {
-            $read[$name] = '';
-            $reason = "\n" . $e->getMessage();
+        // Base et URL sont toujours affichées ; le reste n'est lu que s'il est déclaré.
+        if (!$declared && $name !== 'DB_NAME' && $name !== 'WP_HOME') {
+            continue;
         }
 
-        if (!array_key_exists($name, $env)) {
+        [$read[$name], $reason] = transferLocalConfigValue($setting);
+
+        if (!$declared) {
             continue;
         }
 
@@ -1660,30 +1713,38 @@ function transferCheckLocalSite(): void
                 "Site local inattendu : rien n'a été modifié.\n"
                 . "   %s vaut « %s » dans transfer_local_env, mais WP-CLI lit « %s ».\n"
                 . "   La configuration du projet doit laisser les variables d'environnement l'emporter\n"
-                . '   sur le .env (Dotenv::createImmutable) ; un DATABASE_URL l\'emporte sur DB_NAME.%s',
+                . "   sur le .env (Dotenv::createImmutable) ; un DATABASE_URL l'emporte sur DB_NAME et DB_HOST.%s",
                 $name,
                 $env[$name],
                 $read[$name],
-                $reason,
+                $reason !== '' ? "\n" . $reason : '',
             ));
         }
     }
 
     info(sprintf(
-        '🎯 Site local : base <comment>%s</comment>, URL <comment>%s</comment>',
-        $read['DB_NAME'] !== '' ? $read['DB_NAME'] : 'illisible',
-        $read['WP_HOME'] !== '' ? $read['WP_HOME'] : 'illisible',
+        '🎯 Site local : base <comment>%s</comment>%s, URL <comment>%s</comment>',
+        $shown($read['DB_NAME']),
+        isset($read['DB_HOST']) ? sprintf(' sur <comment>%s</comment>', $read['DB_HOST']) : '',
+        $shown($read['WP_HOME']),
     ));
 
     if (!array_key_exists('DB_NAME', $env)) {
         warning(sprintf(
             'DB_NAME n\'est pas déclaré dans transfer_local_env : la base locale visée est « %s ».',
-            $read['DB_NAME'] !== '' ? $read['DB_NAME'] : 'illisible',
+            $shown($read['DB_NAME']),
+        ));
+    }
+
+    if (!array_key_exists('WP_HOME', $env)) {
+        warning(sprintf(
+            'WP_HOME n\'est pas déclaré dans transfer_local_env : l\'URL locale utilisée est « %s ».',
+            $shown($read['WP_HOME']),
         ));
     }
 
     try {
-        transferWpRun(null, "$bin db query 'SELECT 1' --skip-plugins --skip-themes");
+        transferWpRun(null, transferWpBin(null) . " db query 'SELECT 1' --skip-plugins --skip-themes");
     } catch (\Throwable $e) {
         throw new \RuntimeException(sprintf(
             "La base locale « %s » ne répond pas : rien n'a été modifié.\n%s%s",
@@ -3245,14 +3306,32 @@ function transferLocalUploads(): string
         return get('uploads_path');
     }
 
-    if ($path[0] === '/' || in_array('..', explode('/', $path), true)) {
+    if ($path[0] === '/' || trim($path, './') === '' || in_array('..', explode('/', $path), true)) {
         throw new \InvalidArgumentException(sprintf(
-            'transfer_local_uploads_path doit être relatif à la racine du projet, sans « .. » : « %s ».',
+            'transfer_local_uploads_path doit être un sous-dossier du projet, en chemin relatif et sans « .. » : « %s ».',
             $path,
         ));
     }
 
     return rtrim($path, '/');
+}
+
+/**
+ * Avertit si l'hôte déclare un site local ({{transfer_local_env}}) sans dossier d'uploads :
+ * ceux d'un autre site partiraient, ou seraient mélangés. Déclarer le dossier par défaut
+ * suffit pour un partage voulu.
+ */
+function transferWarnDefaultUploads(): void
+{
+    $site = transferLocalSite();
+
+    if ($site['env'] !== [] && $site['uploads'] === '') {
+        warning(sprintf(
+            'transfer_local_uploads_path n\'est pas déclaré pour « %s » : dossier local %s, peut-être celui d\'un autre site.',
+            $site['host'],
+            transferLocalUploads(),
+        ));
+    }
 }
 
 /**
@@ -3389,6 +3468,7 @@ task('uploads:pull', static function (): void {
     transferUseLocalSite($from);
     $label = $from->getAlias();
     $uploads = transferLocalUploads();
+    transferWarnDefaultUploads();
 
     if (input()->getOption('favicon-only') && input()->getOption('minimal')) {
         throw error('--favicon-only et --minimal ne se combinent pas : --minimal récupère déjà le favicon.');
@@ -3560,6 +3640,7 @@ task('uploads:push', static function (): void {
     transferResetState();
     [$from, $to] = transferSelectEnvs('les uploads');
     transferUseLocalSite($from === null ? $to : null);
+    transferWarnDefaultUploads();
 
     $sourcePath = transferUploadsPath($from);
     $targetPath = transferUploadsPath($to);
@@ -6645,8 +6726,7 @@ function assetsBuildDir(string $themeDir): string
  * Deux processus écrivent sur le terminal : ce script, directement, et le maître de
  * Deployer, qui relaie les lignes du worker avec un décalage (relève toutes les 30 ms) puis
  * efface à partir du curseur ([K) avant d'écrire. Chaque ligne d'état ramène donc le
- * curseur en colonne 0 (
- final) : une ligne relayée la remplace au lieu de s'y accoler.
+ * curseur en colonne 0 ( final) : une ligne relayée la remplace au lieu de s'y accoler.
  * La première ligne d'état attend une seconde, le temps que le maître relaie la ligne
  * `info` écrite juste avant l'étape.
  */

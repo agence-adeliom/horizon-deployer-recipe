@@ -65,10 +65,10 @@ Toutes les fonctions de plomberie prennent un `?Host` et se comportent de façon
 
 `null` désigne le local, mais pas lequel. Quand un code sert plusieurs sites, chaque hôte déclare le sien. Invariants :
 
-- **Sans ces clés, rien ne change** : ni commande, ni sortie.
+- **Sans ces clés dans tout le projet, rien ne change** : ni commande, ni sortie. Dès qu'un hôte déclare `transfer_local_env` (`transferHasLocalSites()`), `db:pull` et `db:push` annoncent la base par défaut pour les autres : une clé oubliée viserait sinon en silence la base d'un autre site.
 - **Hôte de référence.** Chaque tâche de transfert appelle `transferUseLocalSite()` au début : la source d'un pull, la destination d'un push depuis le local (`--to` compris, d'où un paramètre et pas `currentHost()`), `null` entre deux hôtes distants. Les réglages y sont lus et validés une fois. Une nouvelle tâche qui touche au local doit l'appeler aussi.
 - **Injection en un seul point** : `transferWpBin(null)` préfixe `env NOM='valeur' …`. Ne jamais écrire `{{bin/wp_local}}` ailleurs, sauf pour chercher le binaire (`command -v`). `env` et non une affectation nue, que `ddev exec` n'accepte pas. Dossier des uploads : `transferLocalUploads()`, jamais `get('uploads_path')` pour le local.
-- **Contrôle avant écriture** : `transferCheckLocalSite()` compare `DB_NAME` et `WP_HOME` lus par WP-CLI aux valeurs déclarées, puis sonde la base. Écart ou base muette : exception. Appelé avant la question d'import de `db:pull`, et avant tout export de `db:push` depuis le local (sinon la base d'un site partirait sur le serveur d'un autre). Le recipe ne crée jamais de base.
+- **Contrôle avant écriture** : `transferCheckLocalSite()` compare aux valeurs déclarées ce que WP-CLI lit (`DB_NAME`, `DB_HOST`, `DB_PREFIX` par `table_prefix`, `WP_HOME`, `DOMAIN_CURRENT_SITE`), puis sonde la base. Écart ou base muette : exception. Appelé avant la question d'import de `db:pull`, et avant tout export de `db:push` depuis le local (sinon la base d'un site partirait sur le serveur d'un autre). Le recipe ne crée jamais de base.
 - **Un `uploads:push` ne crée jamais le dossier local** : vide, en miroir, il viderait le distant.
 - **Réutilisation** : `transferReuseLocalArchive()` écarte `db-prod-b-<date>` pour l'hôte `prod`.
 

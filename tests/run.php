@@ -63,6 +63,11 @@ foreach (Suite::$tests as $test) {
     // Absente des recipes antérieurs à 1.15.0, que HORIZON_TESTS_RECIPE peut désigner.
     if (function_exists('Deployer\\transferUseLocalSite')) {
         transferUseLocalSite(null);
+
+        // Les hôtes survivent d'un cas à l'autre : aucun ne doit garder son site local.
+        foreach (Deployer::get()->hosts as $h) {
+            $h->set('transfer_local_env', []);
+        }
     }
 
     try {
