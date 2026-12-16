@@ -172,6 +172,9 @@ La question porte sur un fichier local, et n'exige donc aucune lecture du serveu
 posée avant toute connexion utile, ce qui permet de réextraire une archive déjà téléchargée
 même si le serveur est injoignable.
 
+Un fichier d'un autre hôte au nom voisin n'est jamais proposé : `db-prod-b-<date>.sql.gz`
+appartient à `prod-b`, pas à `prod`.
+
 Le fichier retenu est le plus récent par date de modification, et non par l'horodatage de son
 nom, qui ne survit pas à une copie. `set('transfer_reuse_window', 0)` désactive la
 proposition ; toute autre valeur est une durée en secondes.
@@ -1236,6 +1239,8 @@ Surchargeable depuis `deploy.php` ou l'inventaire, **après** le `require_once`.
 | Clé | Défaut | Rôle |
 |---|---|---|
 | `uploads_path` | `web/app/uploads` | Dossier uploads, relatif à la racine du projet et d'une release. Pour un WordPress classique : `wp-content/uploads` |
+| `transfer_local_env` | `[]` | Variables d'environnement des commandes WP-CLI locales, à poser hôte par hôte. Voir [Plusieurs sites locaux sur un même code](#plusieurs-sites-locaux-sur-un-même-code) |
+| `transfer_local_uploads_path` | `''` (soit `uploads_path`) | Dossier local des uploads pour un hôte, relatif à la racine du projet. Le dossier distant reste `uploads_path` |
 | `transfer_tmp_dir` | `{{deploy_path}}/.dep/transfer` | Répertoires de travail distants |
 | `transfer_local_tmp_dir` | `<racine projet>/.dep/transfer` | Répertoire de travail local |
 | `transfer_backup_dir` | `{{deploy_path}}/.dep/backups` | Sauvegardes conservées |
@@ -1289,6 +1294,56 @@ hosts:
     deploy_path: /var/www/preprod
     transfer_protected: false
 ```
+
+### Plusieurs sites locaux sur un même code
+
+Quand un même code sert plusieurs sites (deux marques, par exemple), chaque hôte peut
+déclarer le site local qui lui correspond :
+
+```yaml
+hosts:
+  marque-a:staging:
+    deploy_path: /var/www/marque-a
+    # Aucune clé : site local par défaut (celui du .env).
+
+  marque-b:staging:
+    deploy_path: /var/www/marque-b
+    transfer_local_env:
+      WP_ENV: marque-b
+      WP_HOME: https://marque-b.ddev.site
+      WP_SITEURL: https://marque-b.ddev.site/wp
+      DB_NAME: marque_b
+    transfer_local_uploads_path: web/app/uploads-marque-b
+```
+
+`dep db:pull marque-b:staging` remplit alors la base `marque_b` et réécrit les URLs vers
+`https://marque-b.ddev.site`. `uploads:pull` (avec `--minimal` et `--favicon-only`) écrit dans
+`web/app/uploads-marque-b`. Dans l'autre sens, `dep db:push marque-b:staging --from=local` et
+`uploads:push` partent de ce même site local. Un transfert entre deux hôtes distants ignore
+ces clés, et un hôte qui ne les déclare pas garde le site local par défaut.
+
+**Côté projet, il faut :**
+
+- Une configuration qui laisse les variables d'environnement l'emporter sur le `.env`, y
+  compris en ligne de commande. C'est le cas de Bedrock (`Dotenv::createImmutable()`). Un
+  `DATABASE_URL` dans le `.env` l'emporte en revanche sur `DB_NAME`.
+- Une base déjà créée, que le recipe ne crée jamais. Sous DDEV, une fois par base :
+
+  ```bash
+  ddev mysql -uroot -proot -e "CREATE DATABASE marque_b; GRANT ALL ON marque_b.* TO 'db'@'%';"
+  ```
+
+- Un dossier d'uploads ignoré par git. Il est créé au premier pull. Un `uploads:push` depuis
+  un dossier absent échoue sans rien modifier.
+
+**Contrôle avant écriture.** Avec `transfer_local_env`, `db:pull` affiche la base et l'URL que
+WP-CLI lit réellement avant de proposer l'import, et `db:push` avant d'exporter le site local.
+Si `DB_NAME` ou `WP_HOME` diffère de la valeur déclarée, ou si la base ne répond pas, la tâche
+s'arrête sans toucher à aucune base. Déclarer toujours `DB_NAME` : sans lui, la base visée est
+celle par défaut, et un avertissement le signale.
+
+Les valeurs apparaissent dans les commandes proposées et avec `-vvv` : ne pas y mettre de mot
+de passe. Elles sont prises telles quelles, les `{{placeholders}}` de Deployer sont refusés.
 
 ### Commandes avant / après import
 

@@ -61,6 +61,17 @@ Toutes les fonctions de plomberie prennent un `?Host` et se comportent de façon
 
 `transferResolveEnv()` n'utilise volontairement pas `host()`, qui *crée* un hôte pour un alias inconnu : une faute de frappe passerait inaperçue et la tâche tournerait dans le vide.
 
+### Un site local par hôte : `transfer_local_env` et `transfer_local_uploads_path`
+
+`null` désigne le local, mais pas lequel. Quand un code sert plusieurs sites, chaque hôte déclare le sien. Invariants :
+
+- **Sans ces clés, rien ne change** : ni commande, ni sortie.
+- **Hôte de référence.** Chaque tâche de transfert appelle `transferUseLocalSite()` au début : la source d'un pull, la destination d'un push depuis le local (`--to` compris, d'où un paramètre et pas `currentHost()`), `null` entre deux hôtes distants. Les réglages y sont lus et validés une fois. Une nouvelle tâche qui touche au local doit l'appeler aussi.
+- **Injection en un seul point** : `transferWpBin(null)` préfixe `env NOM='valeur' …`. Ne jamais écrire `{{bin/wp_local}}` ailleurs, sauf pour chercher le binaire (`command -v`). `env` et non une affectation nue, que `ddev exec` n'accepte pas. Dossier des uploads : `transferLocalUploads()`, jamais `get('uploads_path')` pour le local.
+- **Contrôle avant écriture** : `transferCheckLocalSite()` compare `DB_NAME` et `WP_HOME` lus par WP-CLI aux valeurs déclarées, puis sonde la base. Écart ou base muette : exception. Appelé avant la question d'import de `db:pull`, et avant tout export de `db:push` depuis le local (sinon la base d'un site partirait sur le serveur d'un autre). Le recipe ne crée jamais de base.
+- **Un `uploads:push` ne crée jamais le dossier local** : vide, en miroir, il viderait le distant.
+- **Réutilisation** : `transferReuseLocalArchive()` écarte `db-prod-b-<date>` pour l'hôte `prod`.
+
 ### État de nettoyage persisté sur disque
 
 Deployer exécute chaque tâche dans un **processus distinct**. Une tâche enregistrée via `fail()` ne voit donc aucune variable statique de la tâche qui a échoué. La liste des répertoires de travail à supprimer est pour cette raison écrite dans `<racine projet>/.dep/transfer-state.json` (`transferRegisterWorkdir` / `transferReadState` / `transferResetState`), ce qui permet aussi de nettoyer un hôte source absent du sélecteur.
