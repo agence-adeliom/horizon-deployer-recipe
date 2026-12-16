@@ -1387,6 +1387,15 @@ function transferReuseLocalArchive(string $pattern, string $subject): ?string
 
     $candidates = glob(transferProjectRoot() . '/' . $pattern) ?: [];
 
+    // « db-prod-* » trouve aussi « db-prod-b-<date> », fichier de l'hôte « prod-b » : un
+    // texte suivi de la date, là où le nom devrait commencer par elle.
+    [$before, $after] = explode('*', $pattern, 2);
+    $candidates = array_values(array_filter($candidates, static function (string $path) use ($before, $after): bool {
+        $middle = substr(basename($path), strlen($before), -strlen($after));
+
+        return preg_match('/^.+-\d{8}-\d{6}$/', $middle) !== 1;
+    }));
+
     if ($candidates === []) {
         return null;
     }

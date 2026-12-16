@@ -166,3 +166,25 @@ cas('transferReuseLocalArchive : le plus récent par date de modification, gzip 
     contient('âge en heures', $sortie, 'datant de 1h30');
     contient('avertissement', $sortie, 'incomplet ou corrompu');
 });
+
+cas('transferReuseLocalArchive : jamais le fichier d\'un hôte au nom voisin', static function (): void {
+    foreach (array('db-%s.sql.gz', 'uploads-%s.tar.gz') as $forme) {
+        Shell::reinitialiser();
+        Shell::$reel = true;
+        sortie();
+        $motif = sprintf($forme, 'prod-*');
+
+        etatArchive(sprintf($forme, 'prod-b-20261216-120000'), 60);
+        entree(array(), true, array('y'));
+        verifie("$forme : dump de prod-b ignoré pour prod", transferReuseLocalArchive($motif, 'Un fichier'), null);
+        verifie("$forme : aucune question", sortie(), '');
+
+        $prod = etatArchive(sprintf($forme, 'prod-20261216-110000'), 600);
+        entree(array(), true, array('y'));
+        verifie("$forme : celui de prod, même plus ancien", transferReuseLocalArchive($motif, 'Un fichier'), $prod);
+
+        $copie = etatArchive(sprintf($forme, 'prod-20261216-110000-copie'), 30);
+        entree(array(), true, array('y'));
+        verifie("$forme : fichier renommé toujours proposé", transferReuseLocalArchive($motif, 'Un fichier'), $copie);
+    }
+});
