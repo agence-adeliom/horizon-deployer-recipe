@@ -1610,6 +1610,100 @@ function transferSiteUrl(?Host $env): ?string
 }
 
 /**
+ * Vérifie que WP-CLI vise bien le site local déclaré dans {{transfer_local_env}}, et
+ * affiche la base et l'URL qu'il lit. Sans variables déclarées, ne fait rien.
+ *
+ * Déclarer une variable ne garantit pas qu'elle soit lue : un DATABASE_URL du .env
+ * l'emporte sur DB_NAME, et une configuration peut l'ignorer. Sans ce contrôle, l'import
+ * viderait la base d'un autre site. À appeler avant toute écriture.
+ */
+function transferCheckLocalSite(): void
+{
+    $env = transferLocalEnv();
+
+    if ($env === []) {
+        return;
+    }
+
+    $bin = transferWpBin(null);
+    $read = [];
+
+    foreach (['DB_NAME', 'WP_HOME'] as $name) {
+        $reason = '';
+
+        try {
+            $read[$name] = transferWpLastLine(transferWpRun(null, "$bin config get $name --skip-plugins --skip-themes"));
+        } catch (\Throwable $e) {
+            $read[$name] = '';
+            $reason = "\n" . $e->getMessage();
+        }
+
+        if (!array_key_exists($name, $env)) {
+            continue;
+        }
+
+        $same = $name === 'WP_HOME'
+            ? rtrim($read[$name], '/') === rtrim($env[$name], '/')
+            : $read[$name] === $env[$name];
+
+        if (!$same || $read[$name] === '') {
+            throw new \RuntimeException(sprintf(
+                "Site local inattendu : rien n'a été modifié.\n"
+                . "   %s vaut « %s » dans transfer_local_env, mais WP-CLI lit « %s ».\n"
+                . "   La configuration du projet doit laisser les variables d'environnement l'emporter\n"
+                . '   sur le .env (Dotenv::createImmutable) ; un DATABASE_URL l\'emporte sur DB_NAME.%s',
+                $name,
+                $env[$name],
+                $read[$name],
+                $reason,
+            ));
+        }
+    }
+
+    info(sprintf(
+        '🎯 Site local : base <comment>%s</comment>, URL <comment>%s</comment>',
+        $read['DB_NAME'] !== '' ? $read['DB_NAME'] : 'illisible',
+        $read['WP_HOME'] !== '' ? $read['WP_HOME'] : 'illisible',
+    ));
+
+    if (!array_key_exists('DB_NAME', $env)) {
+        warning(sprintf(
+            'DB_NAME n\'est pas déclaré dans transfer_local_env : la base locale visée est « %s ».',
+            $read['DB_NAME'] !== '' ? $read['DB_NAME'] : 'illisible',
+        ));
+    }
+
+    try {
+        transferWpRun(null, "$bin db query 'SELECT 1' --skip-plugins --skip-themes");
+    } catch (\Throwable $e) {
+        throw new \RuntimeException(sprintf(
+            "La base locale « %s » ne répond pas : rien n'a été modifié.\n%s%s",
+            $read['DB_NAME'],
+            $e->getMessage(),
+            transferCreateDatabaseHint($read['DB_NAME']),
+        ));
+    }
+}
+
+/**
+ * Commande DDEV qui crée une base locale et donne ses droits à l'utilisateur « db », ou
+ * chaîne vide hors DDEV ou pour un nom à échapper. Le recipe ne crée jamais de base : une
+ * faute de frappe dans DB_NAME passerait inaperçue.
+ */
+function transferCreateDatabaseHint(string $name): string
+{
+    if (strpos(trim(parse('{{transfer_local_prefix}}')), 'ddev') !== 0 || preg_match('/^[A-Za-z0-9_]+$/D', $name) !== 1) {
+        return '';
+    }
+
+    return sprintf(
+        "\n   Si elle n'existe pas encore, la créer depuis l'hôte :\n"
+        . '   ddev mysql -uroot -proot -e "CREATE DATABASE %1$s; GRANT ALL ON %1$s.* TO \'db\'@\'%%\';"',
+        $name,
+    );
+}
+
+/**
  * Étapes de search-replace : d'abord l'URL complète (avec le protocole), puis le
  * domaine nu. La seconde passe rattrape ce que la première ne voit pas : http://,
  * les URLs protocol-relative (//domaine), celles échappées en JSON dans les blocs

@@ -60,3 +60,87 @@ cas('transferUseLocalSite : réglages refusés dès le début de la tâche', sta
         }, \InvalidArgumentException::class, 'transfer_local_env');
     }
 });
+
+/** Hôte de référence de la marque B, et ce que WP-CLI lit en local. */
+function siteLocalLu(string $base, string $url, ?array $variables = null): void
+{
+    transferUseLocalSite(hote('marque-b', array('transfer_local_env' => $variables ?? siteLocalVariables())));
+    Shell::quand('/config get DB_NAME/', "Deprecated: bruit\n$base\n", 'local');
+    Shell::quand('/config get WP_HOME/', $url, 'local');
+}
+
+cas('transferCheckLocalSite : inerte sans variables', static function (): void {
+    transferUseLocalSite(hote('marque-a'));
+    transferCheckLocalSite();
+    verifie('aucune commande', Shell::commandes(), array());
+    verifie('aucune sortie', sortie(), '');
+});
+
+cas('transferCheckLocalSite : site conforme, base et URL affichées', static function (): void {
+    siteLocalLu('marque_b', 'https://marque-b.ddev.site/');
+    transferCheckLocalSite();
+    $sortie = sortie();
+    contient('base lue', $sortie, 'marque_b');
+    contient('URL lue, slash final toléré', $sortie, 'https://marque-b.ddev.site/');
+    $sonde = uneCommande('base interrogée', '/db query /');
+    contient('avec les variables', $sonde['commande'] ?? '', "DB_NAME='marque_b' wp db query 'SELECT 1'");
+    contient('sans code du projet', $sonde['commande'] ?? '', '--skip-plugins --skip-themes');
+});
+
+cas('transferCheckLocalSite : autre base que celle déclarée', static function (): void {
+    siteLocalLu('db', 'https://marque-b.ddev.site');
+    $e = leve('arrêt', static function (): void {
+        transferCheckLocalSite();
+    }, \RuntimeException::class, 'marque_b');
+    contient('base lue citée', $e ? $e->getMessage() : '', '« db »');
+    contient('cause possible', $e ? $e->getMessage() : '', 'DATABASE_URL');
+    aucuneCommande('base jamais touchée', '/ db /');
+});
+
+cas('transferCheckLocalSite : autre URL que celle déclarée', static function (): void {
+    siteLocalLu('marque_b', 'https://marque-a.ddev.site');
+    leve('arrêt', static function (): void {
+        transferCheckLocalSite();
+    }, \RuntimeException::class, 'https://marque-a.ddev.site');
+    aucuneCommande('base jamais touchée', '/ db /');
+});
+
+cas('transferCheckLocalSite : valeur déclarée illisible', static function (): void {
+    transferUseLocalSite(hote('marque-b', array('transfer_local_env' => siteLocalVariables())));
+    Shell::quand('/config get DB_NAME/', new \RuntimeException('wp-config.php introuvable'));
+    leve('arrêt', static function (): void {
+        transferCheckLocalSite();
+    }, \RuntimeException::class, 'wp-config.php introuvable');
+    aucuneCommande('base jamais touchée', '/ db /');
+});
+
+cas('transferCheckLocalSite : base absente, jamais créée', static function (): void {
+    siteLocalLu('marque_b', 'https://marque-b.ddev.site');
+    Shell::quand('/db query /', new \RuntimeException("ERROR 1049 (42000): Unknown database 'marque_b'"));
+    $e = leve('arrêt', static function (): void {
+        transferCheckLocalSite();
+    }, \RuntimeException::class, 'Unknown database');
+    $message = $e ? $e->getMessage() : '';
+    contient('rien de modifié', $message, "rien n'a été modifié");
+    contient('commande de création', $message, 'ddev mysql -uroot -proot -e "CREATE DATABASE marque_b; GRANT ALL ON marque_b.* TO \'db\'@\'%\';"');
+    aucuneCommande('aucune création', '/CREATE DATABASE/');
+});
+
+cas('transferCheckLocalSite : pas de commande de création hors DDEV ou pour un nom inhabituel', static function (): void {
+    foreach (array(array('marque_b', ''), array('marque-b', 'ddev exec ')) as $essai) {
+        Shell::reinitialiser();
+        Suite::$courant->set('transfer_local_prefix', $essai[1]);
+        siteLocalLu($essai[0], 'https://marque-b.ddev.site', array('DB_NAME' => $essai[0]));
+        Shell::quand('/db query /', new \RuntimeException('Unknown database'));
+        $e = leve('arrêt', static function (): void {
+            transferCheckLocalSite();
+        }, \RuntimeException::class);
+        absent('aucune suggestion', $e ? $e->getMessage() : 'CREATE DATABASE', 'CREATE DATABASE');
+    }
+});
+
+cas('transferCheckLocalSite : DB_NAME non déclaré, avertissement', static function (): void {
+    siteLocalLu('db', 'https://marque-b.ddev.site', array('WP_HOME' => 'https://marque-b.ddev.site'));
+    transferCheckLocalSite();
+    contient('base par défaut nommée', sortie(), 'DB_NAME n\'est pas déclaré dans transfer_local_env : la base locale visée est « db ».');
+});
