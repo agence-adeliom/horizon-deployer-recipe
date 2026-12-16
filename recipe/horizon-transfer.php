@@ -3225,6 +3225,28 @@ function transferPullMinimal(Host $from, string $remoteUploads, string $uploads)
 }
 
 /**
+ * Dossier local des uploads, relatif à la racine du projet : celui que l'hôte de la tâche
+ * déclare ({{transfer_local_uploads_path}}), sinon {{uploads_path}}.
+ */
+function transferLocalUploads(): string
+{
+    $path = transferLocalSite()['uploads'];
+
+    if ($path === '') {
+        return get('uploads_path');
+    }
+
+    if ($path[0] === '/' || in_array('..', explode('/', $path), true)) {
+        throw new \InvalidArgumentException(sprintf(
+            'transfer_local_uploads_path doit être relatif à la racine du projet, sans « .. » : « %s ».',
+            $path,
+        ));
+    }
+
+    return rtrim($path, '/');
+}
+
+/**
  * Chemin réel du dossier uploads d'un environnement.
  *
  * Côté distant il y a deux symlinks à traverser : `current` vers la release, et
@@ -3235,7 +3257,7 @@ function transferPullMinimal(Host $from, string $remoteUploads, string $uploads)
 function transferUploadsPath(?Host $env): string
 {
     $path = $env === null
-        ? transferProjectRoot() . '/' . get('uploads_path')
+        ? transferProjectRoot() . '/' . transferLocalUploads()
         : transferResolvePath($env, '{{current_path}}/{{uploads_path}}');
 
     if (!transferTest($env, sprintf('[ -d %s ]', escapeshellarg($path)))) {
@@ -3355,8 +3377,9 @@ desc('Archive les uploads distants, les télécharge, puis propose l\'extraction
 task('uploads:pull', static function (): void {
     transferResetState();
     $from = currentHost();
+    transferUseLocalSite($from);
     $label = $from->getAlias();
-    $uploads = get('uploads_path');
+    $uploads = transferLocalUploads();
 
     if (input()->getOption('favicon-only') && input()->getOption('minimal')) {
         throw error('--favicon-only et --minimal ne se combinent pas : --minimal récupère déjà le favicon.');
@@ -3527,6 +3550,7 @@ desc('Copie les uploads d\'un environnement vers un autre : dep uploads:push sta
 task('uploads:push', static function (): void {
     transferResetState();
     [$from, $to] = transferSelectEnvs('les uploads');
+    transferUseLocalSite($from === null ? $to : null);
 
     $sourcePath = transferUploadsPath($from);
     $targetPath = transferUploadsPath($to);

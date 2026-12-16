@@ -263,3 +263,111 @@ cas('db:push entre deux hôtes distants : variables ignorées', static function 
     vrai('import fait', Shell::appel('/db import/') !== null);
     aucuneCommande('aucune variable', '/env WP_ENV/');
 });
+
+/** Hôte de la marque B dont les uploads distants existent. */
+function siteLocalUploads(): Host\Host
+{
+    list(, $b) = siteLocalMarques();
+    Shell::quand('/^if \[ -d /', '+true');
+    Shell::quand('/readlink -f/', '/srv/b/shared/uploads', $b->getAlias());
+    Shell::quand('/find .* \| wc -l/', '12');
+
+    return $b;
+}
+
+cas('transferLocalUploads : dossier de l\'hôte, sinon uploads_path', static function (): void {
+    verifie('par défaut', transferLocalUploads(), 'web/app/uploads');
+
+    Suite::$courant->set('uploads_path', 'wp-content/uploads');
+    verifie('uploads_path du projet', transferLocalUploads(), 'wp-content/uploads');
+
+    transferUseLocalSite(hote('marque-b', array('transfer_local_uploads_path' => 'web/app/uploads-marque-b/')));
+    verifie('dossier de l\'hôte, sans slash final', transferLocalUploads(), 'web/app/uploads-marque-b');
+
+    foreach (array('/tmp/x', 'web/../../x', '..', '/') as $chemin) {
+        transferUseLocalSite(hote('marque-b', array('transfer_local_uploads_path' => $chemin)));
+        leve($chemin, static function (): void {
+            transferLocalUploads();
+        }, \InvalidArgumentException::class, 'transfer_local_uploads_path');
+    }
+});
+
+cas('uploads:pull : archive extraite dans le dossier de la marque', static function (): void {
+    $b = siteLocalUploads();
+    $racine = (string) getenv('DEPLOYER_ROOT');
+    entree(array(), true, array('y', 'y'));
+    tache('uploads:pull', $b);
+
+    $test = Shell::appel('/^if \[ -d /');
+    contient('distant : uploads_path', $test['commande'] ?? '', "/current/web/app/uploads'");
+    uneCommande('dossier créé', '#^mkdir -p \'' . preg_quote($racine, '#') . '/web/app/uploads-marque-b\'$#');
+    contient('extraction', Shell::appel('/^tar -xzf/')['commande'] ?? '', "-C '$racine/web/app/uploads-marque-b'");
+    contient('message', sortie(), 'Uploads récupérés dans ./web/app/uploads-marque-b');
+});
+
+cas('uploads:pull -n : extraction manuelle dans le dossier de la marque', static function (): void {
+    tache('uploads:pull', siteLocalUploads());
+    contient('commande', sortie(), 'mkdir -p web/app/uploads-marque-b && tar -xzf uploads-');
+});
+
+cas('uploads:pull : extraction réelle dans un dossier absent', static function (): void {
+    $racine = (string) getenv('DEPLOYER_ROOT');
+    $deploy = dossierTemporaire();
+    mkdir("$deploy/current/web/app/uploads/2024", 0777, true);
+    file_put_contents("$deploy/current/web/app/uploads/2024/a.jpg", 'a');
+    $b = hoteLocal('marque-b', array('deploy_path' => $deploy, 'transfer_local_uploads_path' => 'web/app/uploads-marque-b'));
+    // Archive récente déjà là : le transfert rsync n'est pas en jeu ici.
+    Shell::bash('tar -czf ' . escapeshellarg("$racine/uploads-" . $b->getAlias() . '-20260101-000000.tar.gz') . ' -C ' . escapeshellarg("$deploy/current/web/app/uploads") . ' .');
+    Shell::$reel = true;
+    entree(array(), true, array('y', 'y'));
+    tache('uploads:pull', $b);
+    verifie('fichier extrait', is_file("$racine/web/app/uploads-marque-b/2024/a.jpg"), true);
+    verifie('dossier par défaut intact', is_dir("$racine/web/app/uploads"), false);
+});
+
+cas('uploads:pull --minimal : dossier de la marque', static function (): void {
+    $b = siteLocalUploads();
+    Shell::quand('/--dry-run/', '   → 4 fichier(s) à transférer, 0 à supprimer à la destination.', 'local');
+    entree(array('minimal' => true), true, array('y'));
+    tache('uploads:pull', $b);
+    $rsync = uneCommande('rsync', '/^set -o pipefail\nrsync .*--max-size=1M/');
+    contient('source et destination', $rsync['commande'] ?? '', "'/srv/b/shared/uploads/' '" . getenv('DEPLOYER_ROOT') . "/web/app/uploads-marque-b/'");
+});
+
+cas('uploads:pull --favicon-only : base et dossier de la marque', static function (): void {
+    $b = siteLocalUploads();
+    Shell::quand("/DB_NAME='marque_b' wp option get site_icon/", '5', 'local');
+    Shell::quand("/DB_NAME='marque_b' wp post meta get 5 _wp_attached_file/", 'icone.png', 'local');
+    Shell::quand('/^ls -1 /', '/srv/b/shared/uploads/icone.png');
+    entree(array('favicon-only' => true), true, array('y'));
+    tache('uploads:pull', $b);
+    contient('rsync', Shell::appel('/rsync /')['commande'] ?? '', "'/srv/b/shared/uploads/' '" . getenv('DEPLOYER_ROOT') . "/web/app/uploads-marque-b/'");
+});
+
+cas('uploads:push depuis le local : dossier de la marque visée par --to', static function (): void {
+    $b = siteLocalUploads();
+    Shell::quand('/--dry-run/', '   → 2 fichier(s) à transférer, 0 à supprimer à la destination.');
+    entree(array('from' => 'local', 'to' => $b->getAlias(), 'strategy' => 'merge'), true, array('y'));
+    tache('uploads:push', Suite::$courant);
+    contient('source et destination', Shell::appel('/--info=progress2/')['commande'] ?? '', "'" . getenv('DEPLOYER_ROOT') . "/web/app/uploads-marque-b/' '/srv/b/shared/uploads/'");
+});
+
+cas('uploads:push --strategy=mirror : dossier local absent, distant intact', static function (): void {
+    list(, $b) = siteLocalMarques();
+    Shell::quand('/^if \[ -d .*uploads-marque-b/', '', 'local');
+    Shell::quand('/^if \[ -d /', '+true');
+    entree(array('from' => 'local', 'to' => $b->getAlias(), 'strategy' => 'mirror'), true, array('y'));
+    leve('arrêt', static function (): void {
+        tache('uploads:push', Suite::$courant);
+    }, \RuntimeException::class, 'uploads-marque-b');
+    aucuneCommande('aucune synchronisation', '/rsync|^mkdir/');
+});
+
+cas('uploads:push entre deux hôtes distants : dossier local ignoré', static function (): void {
+    list($a, $b) = siteLocalMarques();
+    Shell::quand('/^if \[ -d /', '+true');
+    Shell::quand('/--dry-run/', '   → 2 fichier(s) à transférer, 0 à supprimer à la destination.');
+    entree(array('from' => $a->getAlias(), 'to' => $b->getAlias(), 'strategy' => 'merge'));
+    tache('uploads:push', $b);
+    aucuneCommande('dossier de la marque jamais utilisé', '/uploads-marque-b/');
+});
