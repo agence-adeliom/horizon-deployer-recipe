@@ -65,7 +65,7 @@ use Symfony\Component\Console\Output\OutputInterface;
 // donc la redéclaration est fatale avant même qu'un `if (defined(...)) return;`
 // n'ait pu s'exécuter. La constante ci-dessous sert donc de marqueur de version,
 // utile pour tester la présence du recipe depuis un deploy.php.
-define('HORIZON_TRANSFER_RECIPE', '1.14.0');
+define('HORIZON_TRANSFER_RECIPE', '1.15.0');
 
 /*
 |--------------------------------------------------------------------------
@@ -89,6 +89,15 @@ set('transfer_backup_dir', '{{deploy_path}}/.dep/backups');
 // release. Valeur par défaut Bedrock ; pour un WordPress classique :
 // set('uploads_path', 'wp-content/uploads');
 set('uploads_path', 'web/app/uploads');
+
+// Site local correspondant à un hôte, quand un même code sert plusieurs sites. À poser
+// hôte par hôte dans l'inventaire ; sans ces clés, rien ne change.
+//   transfer_local_env : variables d'environnement passées aux commandes WP-CLI locales
+//   (WP_ENV, WP_HOME, WP_SITEURL, DB_NAME…). Elles l'emportent sur le .env de Bedrock.
+//   transfer_local_uploads_path : dossier local des uploads, relatif à la racine du
+//   projet. Vide = uploads_path, qui reste dans tous les cas le dossier distant.
+set('transfer_local_env', []);
+set('transfer_local_uploads_path', '');
 
 // Terminal où s'affichent les compteurs sur une seule ligne (simulations et transferts
 // rsync lancés depuis cette machine). Deployer relaie la sortie des tâches ligne par
@@ -498,9 +507,118 @@ function transferTest(?Host $env, string $command): bool
     return trim(transferWpRun($env, "if $command; then echo +true; fi")) === '+true';
 }
 
+/**
+ * Site local visé par la tâche en cours : lu, ou remplacé si $site est fourni.
+ *
+ * Une variable statique suffit : elle ne sert qu'à l'intérieur d'une tâche, donc d'un
+ * processus. Chaque tâche de transfert la fixe au début, ce qui efface celle d'avant.
+ *
+ * @return array{host: string, env: array<string, string>, uploads: string}
+ */
+function transferLocalSite(?array $site = null): array
+{
+    static $current = ['host' => '', 'env' => [], 'uploads' => ''];
+
+    if ($site !== null) {
+        $current = $site;
+    }
+
+    return $current;
+}
+
+/**
+ * Fixe le site local de la tâche d'après l'hôte distant concerné : la source d'un pull,
+ * la destination d'un push, qui n'est pas forcément l'hôte courant (--to). null : site
+ * local par défaut.
+ */
+function transferUseLocalSite(?Host $host): void
+{
+    $site = ['host' => '', 'env' => [], 'uploads' => ''];
+
+    if ($host !== null) {
+        on($host, static function () use ($host, &$site): void {
+            $site = [
+                'host' => $host->getAlias(),
+                'env' => transferValidateLocalEnv(get('transfer_local_env', [])),
+                'uploads' => trim((string) get('transfer_local_uploads_path', '')),
+            ];
+        });
+    }
+
+    transferLocalSite($site);
+}
+
+/**
+ * Contrôle et convertit {{transfer_local_env}}. Fonction pure.
+ *
+ * Une valeur contenant « {{ » est refusée : Deployer la remplacerait dans la commande,
+ * selon l'hôte courant.
+ *
+ * @param mixed $values
+ * @return array<string, string>
+ */
+function transferValidateLocalEnv($values): array
+{
+    if (!is_array($values)) {
+        throw new \InvalidArgumentException('transfer_local_env doit être une liste de variables « NOM: valeur ».');
+    }
+
+    $env = [];
+
+    foreach ($values as $name => $value) {
+        if (preg_match('/^[A-Za-z_][A-Za-z0-9_]*$/D', (string) $name) !== 1) {
+            throw new \InvalidArgumentException(sprintf('transfer_local_env : nom de variable invalide « %s ».', $name));
+        }
+
+        if (is_bool($value)) {
+            $value = $value ? 'true' : 'false';
+        }
+
+        if (!is_scalar($value) || strpos((string) $value, '{{') !== false) {
+            throw new \InvalidArgumentException(sprintf(
+                'transfer_local_env : valeur invalide pour « %s » (texte ou nombre attendu, sans « {{ »).',
+                $name,
+            ));
+        }
+
+        $env[$name] = (string) $value;
+    }
+
+    return $env;
+}
+
+/**
+ * @return array<string, string>
+ */
+function transferLocalEnv(): array
+{
+    return transferLocalSite()['env'];
+}
+
+/**
+ * Préfixe des commandes WP-CLI locales : « env NOM='valeur' … », ou vide. `env` et non
+ * une affectation nue, que `ddev exec` prendrait pour le nom de la commande.
+ */
+function transferLocalEnvPrefix(): string
+{
+    $env = transferLocalEnv();
+
+    if ($env === []) {
+        return '';
+    }
+
+    $prefix = 'env ';
+
+    foreach ($env as $name => $value) {
+        $prefix .= $name . '=' . escapeshellarg($value) . ' ';
+    }
+
+    return $prefix;
+}
+
 function transferWpBin(?Host $env): string
 {
-    return $env === null ? '{{bin/wp_local}}' : '{{bin/wp}}';
+    return $env === null ? transferLocalEnvPrefix() . '{{bin/wp_local}}' : '{{bin/wp}}';
 }
 
 /**
@@ -1270,6 +1388,15 @@ function transferReuseLocalArchive(string $pattern, string $subject): ?string
 
     $candidates = glob(transferProjectRoot() . '/' . $pattern) ?: [];
 
+    // « db-prod-* » trouve aussi « db-prod-b-<date> », fichier de l'hôte « prod-b » : un
+    // texte suivi de la date, là où le nom devrait commencer par elle.
+    [$before, $after] = explode('*', $pattern, 2);
+    $candidates = array_values(array_filter($candidates, static function (string $path) use ($before, $after): bool {
+        $middle = substr(basename($path), strlen($before), -strlen($after));
+
+        return preg_match('/^.+-\d{8}-\d{6}/', $middle) !== 1;
+    }));
+
     if ($candidates === []) {
         return null;
     }
@@ -1490,6 +1617,160 @@ function transferSiteUrl(?Host $env): ?string
     }
 
     return null;
+}
+
+/**
+ * Valeur qu'une commande `wp config get` lit en local, ou chaîne vide avec la raison.
+ *
+ * @return array{0: string, 1: string} [valeur, message d'erreur]
+ */
+function transferLocalConfigValue(string $name): array
+{
+    try {
+        return [transferWpLastLine(transferWpRun(
+            null,
+            sprintf('%s config get %s --skip-plugins --skip-themes', transferWpBin(null), $name),
+        )), ''];
+    } catch (\Throwable $e) {
+        return ['', $e->getMessage()];
+    }
+}
+
+/**
+ * Vrai si un hôte au moins déclare {{transfer_local_env}} : le projet a plusieurs sites
+ * locaux, et un hôte sans cette clé vise celui par défaut.
+ */
+function transferHasLocalSites(): bool
+{
+    foreach (Deployer::get()->hosts as $host) {
+        if ($host->get('transfer_local_env', []) !== []) {
+            return true;
+        }
+    }
+
+    return false;
+}
+
+/**
+ * Vérifie que WP-CLI vise bien le site local déclaré dans {{transfer_local_env}}, et
+ * affiche la base et l'URL qu'il lit. À appeler avant toute écriture.
+ *
+ * Déclarer une variable ne garantit pas qu'elle soit lue : un DATABASE_URL du .env
+ * l'emporte sur DB_NAME et DB_HOST, et une configuration peut l'ignorer. Sans ce contrôle,
+ * l'import viderait la base d'un autre site.
+ *
+ * Hôte sans variables : rien, sauf si un autre hôte en déclare. La clé a alors pu être
+ * oubliée, et le site par défaut est annoncé avant la question.
+ */
+function transferCheckLocalSite(): void
+{
+    $env = transferLocalEnv();
+    $shown = static fn(string $value): string => $value !== '' ? $value : 'illisible';
+
+    if ($env === []) {
+        if (transferHasLocalSites()) {
+            info(sprintf(
+                '🎯 Site local par défaut (« %s » ne déclare pas transfer_local_env) : base <comment>%s</comment>, URL <comment>%s</comment>',
+                transferLocalSite()['host'],
+                $shown(transferLocalConfigValue('DB_NAME')[0]),
+                $shown(transferLocalConfigValue('WP_HOME')[0]),
+            ));
+        }
+
+        return;
+    }
+
+    // Tout ce qui désigne une base ou un site. DB_PREFIX se lit dans $table_prefix.
+    $names = [
+        'DB_NAME' => 'DB_NAME',
+        'DB_HOST' => 'DB_HOST',
+        'DB_PREFIX' => 'table_prefix',
+        'WP_HOME' => 'WP_HOME',
+        'DOMAIN_CURRENT_SITE' => 'DOMAIN_CURRENT_SITE',
+    ];
+    $read = [];
+
+    foreach ($names as $name => $setting) {
+        $declared = array_key_exists($name, $env);
+
+        // Base et URL sont toujours affichées ; le reste n'est lu que s'il est déclaré.
+        if (!$declared && $name !== 'DB_NAME' && $name !== 'WP_HOME') {
+            continue;
+        }
+
+        [$read[$name], $reason] = transferLocalConfigValue($setting);
+
+        if (!$declared) {
+            continue;
+        }
+
+        $same = $name === 'WP_HOME'
+            ? rtrim($read[$name], '/') === rtrim($env[$name], '/')
+            : $read[$name] === $env[$name];
+
+        if (!$same || $read[$name] === '') {
+            throw new \RuntimeException(sprintf(
+                "Site local inattendu : rien n'a été modifié.\n"
+                . "   %s vaut « %s » dans transfer_local_env, mais WP-CLI lit « %s ».\n"
+                . "   La configuration du projet doit laisser les variables d'environnement l'emporter\n"
+                . "   sur le .env (Dotenv::createImmutable) ; un DATABASE_URL l'emporte sur DB_NAME et DB_HOST.%s",
+                $name,
+                $env[$name],
+                $read[$name],
+                $reason !== '' ? "\n" . $reason : '',
+            ));
+        }
+    }
+
+    info(sprintf(
+        '🎯 Site local : base <comment>%s</comment>%s, URL <comment>%s</comment>',
+        $shown($read['DB_NAME']),
+        isset($read['DB_HOST']) ? sprintf(' sur <comment>%s</comment>', $read['DB_HOST']) : '',
+        $shown($read['WP_HOME']),
+    ));
+
+    if (!array_key_exists('DB_NAME', $env)) {
+        warning(sprintf(
+            'DB_NAME n\'est pas déclaré dans transfer_local_env : la base locale visée est « %s ».',
+            $shown($read['DB_NAME']),
+        ));
+    }
+
+    if (!array_key_exists('WP_HOME', $env)) {
+        warning(sprintf(
+            'WP_HOME n\'est pas déclaré dans transfer_local_env : l\'URL locale utilisée est « %s ».',
+            $shown($read['WP_HOME']),
+        ));
+    }
+
+    try {
+        transferWpRun(null, transferWpBin(null) . " db query 'SELECT 1' --skip-plugins --skip-themes");
+    } catch (\Throwable $e) {
+        throw new \RuntimeException(sprintf(
+            "La base locale « %s » ne répond pas : rien n'a été modifié.\n%s%s",
+            $read['DB_NAME'],
+            $e->getMessage(),
+            transferCreateDatabaseHint($read['DB_NAME']),
+        ));
+    }
+}
+
+/**
+ * Commande DDEV qui crée une base locale et donne ses droits à l'utilisateur « db », ou
+ * chaîne vide hors DDEV ou pour un nom à échapper. Le recipe ne crée jamais de base : une
+ * faute de frappe dans DB_NAME passerait inaperçue.
+ */
+function transferCreateDatabaseHint(string $name): string
+{
+    if (strpos(trim(parse('{{transfer_local_prefix}}')), 'ddev') !== 0 || preg_match('/^[A-Za-z0-9_]+$/D', $name) !== 1) {
+        return '';
+    }
+
+    return sprintf(
+        "\n   Si elle n'existe pas encore, la créer depuis l'hôte :\n"
+        . '   ddev mysql -uroot -proot -e "CREATE DATABASE %1$s; GRANT ALL ON %1$s.* TO \'db\'@\'%%\';"',
+        $name,
+    );
 }
 
 /**
@@ -1951,13 +2232,14 @@ function transferMultisiteSearchReplaceSteps(
 function transferSearchReplace(?Host $env, ?string $fromUrl, ?string $toUrl, ?array $before = null): void
 {
     $imported = transferMultisiteSites($env);
+    $variables = $env === null ? transferLocalEnvPrefix() : '';
 
     if ($imported !== null) {
         $steps = transferMultisiteSearchReplaceSteps($env, $imported, $before, $fromUrl, $toUrl);
 
         if ($steps === null) {
             info('   À lancer à la main, domaine par domaine, du plus long au plus court :');
-            info('   <comment>wp search-replace ANCIEN_DOMAINE NOUVEAU_DOMAINE --all-tables --skip-columns=guid</comment>');
+            info('   <comment>' . $variables . 'wp search-replace ANCIEN_DOMAINE NOUVEAU_DOMAINE --all-tables --skip-columns=guid</comment>');
 
             return;
         }
@@ -1985,7 +2267,7 @@ function transferSearchReplace(?Host $env, ?string $fromUrl, ?string $toUrl, ?ar
             $fromUrl ? 'de destination' : 'de la source',
             transferEnvLabel($env),
         ));
-        info('   À lancer à la main : <comment>wp search-replace ANCIENNE_URL NOUVELLE_URL --all-tables --skip-columns=guid</comment>');
+        info('   À lancer à la main : <comment>' . $variables . 'wp search-replace ANCIENNE_URL NOUVELLE_URL --all-tables --skip-columns=guid</comment>');
 
         return;
     }
@@ -3013,6 +3295,46 @@ function transferPullMinimal(Host $from, string $remoteUploads, string $uploads)
 }
 
 /**
+ * Dossier local des uploads, relatif à la racine du projet : celui que l'hôte de la tâche
+ * déclare ({{transfer_local_uploads_path}}), sinon {{uploads_path}}.
+ */
+function transferLocalUploads(): string
+{
+    $path = transferLocalSite()['uploads'];
+
+    if ($path === '') {
+        return get('uploads_path');
+    }
+
+    if ($path[0] === '/' || trim($path, './') === '' || in_array('..', explode('/', $path), true)) {
+        throw new \InvalidArgumentException(sprintf(
+            'transfer_local_uploads_path doit être un sous-dossier du projet, en chemin relatif et sans « .. » : « %s ».',
+            $path,
+        ));
+    }
+
+    return rtrim($path, '/');
+}
+
+/**
+ * Avertit si l'hôte déclare un site local ({{transfer_local_env}}) sans dossier d'uploads :
+ * ceux d'un autre site partiraient, ou seraient mélangés. Déclarer le dossier par défaut
+ * suffit pour un partage voulu.
+ */
+function transferWarnDefaultUploads(): void
+{
+    $site = transferLocalSite();
+
+    if ($site['env'] !== [] && $site['uploads'] === '') {
+        warning(sprintf(
+            'transfer_local_uploads_path n\'est pas déclaré pour « %s » : dossier local %s, peut-être celui d\'un autre site.',
+            $site['host'],
+            transferLocalUploads(),
+        ));
+    }
+}
+
+/**
  * Chemin réel du dossier uploads d'un environnement.
  *
  * Côté distant il y a deux symlinks à traverser : `current` vers la release, et
@@ -3023,7 +3345,7 @@ function transferPullMinimal(Host $from, string $remoteUploads, string $uploads)
 function transferUploadsPath(?Host $env): string
 {
     $path = $env === null
-        ? transferProjectRoot() . '/' . get('uploads_path')
+        ? transferProjectRoot() . '/' . transferLocalUploads()
         : transferResolvePath($env, '{{current_path}}/{{uploads_path}}');
 
     if (!transferTest($env, sprintf('[ -d %s ]', escapeshellarg($path)))) {
@@ -3077,6 +3399,7 @@ desc('Exporte la base distante, la télécharge en .sql.gz à la racine du proje
 task('db:pull', static function (): void {
     transferResetState();
     $from = currentHost();
+    transferUseLocalSite($from);
     $label = $from->getAlias();
 
     info("🌍 Source : <comment>$label</comment> — {{deploy_path}}");
@@ -3111,7 +3434,7 @@ task('db:pull', static function (): void {
         transferSize(null, $localPath),
     ));
 
-    $manual = sprintf('gunzip -c %s | {{transfer_local_prefix}}{{bin/wp_local}} db import -', $localName);
+    $manual = sprintf('gunzip -c %s | {{transfer_local_prefix}}%s db import -', $localName, transferWpBin(null));
 
     if (!testLocally('command -v {{bin/wp_local}} > /dev/null 2>&1')) {
         warning('WP-CLI est introuvable en local : import automatique impossible.');
@@ -3119,6 +3442,8 @@ task('db:pull', static function (): void {
 
         return;
     }
+
+    transferCheckLocalSite();
 
     if (!transferConfirm('Vider la base de données LOCALE et y importer ce dump maintenant ?', false)) {
         info('   Dump conservé, la base locale n\'a pas été touchée.');
@@ -3140,8 +3465,10 @@ desc('Archive les uploads distants, les télécharge, puis propose l\'extraction
 task('uploads:pull', static function (): void {
     transferResetState();
     $from = currentHost();
+    transferUseLocalSite($from);
     $label = $from->getAlias();
-    $uploads = get('uploads_path');
+    $uploads = transferLocalUploads();
+    transferWarnDefaultUploads();
 
     if (input()->getOption('favicon-only') && input()->getOption('minimal')) {
         throw error('--favicon-only et --minimal ne se combinent pas : --minimal récupère déjà le favicon.');
@@ -3266,6 +3593,12 @@ desc('Copie la base d\'un environnement vers un autre : dep db:push staging --fr
 task('db:push', static function (): void {
     transferResetState();
     [$from, $to] = transferSelectEnvs('la base de données');
+    // Le site local n'intervient que s'il est la source : c'est alors celui de la destination.
+    transferUseLocalSite($from === null ? $to : null);
+
+    if ($from === null) {
+        transferCheckLocalSite();
+    }
 
     info(sprintf(
         '📋 Base de données : <comment>%s</comment> → <comment>%s</comment>%s',
@@ -3306,6 +3639,8 @@ desc('Copie les uploads d\'un environnement vers un autre : dep uploads:push sta
 task('uploads:push', static function (): void {
     transferResetState();
     [$from, $to] = transferSelectEnvs('les uploads');
+    transferUseLocalSite($from === null ? $to : null);
+    transferWarnDefaultUploads();
 
     $sourcePath = transferUploadsPath($from);
     $targetPath = transferUploadsPath($to);

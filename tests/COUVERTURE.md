@@ -28,7 +28,8 @@ Deux suites complémentaires :
 | `transferRun` | `execution` | Exécution SSH réelle | Tous |
 | `transferWpRun` | `execution` | `cd {{current_path}}` réel, pipes et `pipefail` sur le serveur | Tous |
 | `transferTest` | `execution` | | `40-uploads-push`, `60-roles` (`roles:status`) |
-| `transferWpBin` | `wp-cli` | | Tous |
+| `transferLocalSite`, `transferUseLocalSite`, `transferValidateLocalEnv`, `transferLocalEnv`, `transferLocalEnvPrefix` | `site-local` (échappement vérifié par bash) | Variables qui l'emportent réellement sur le `.env` | `90-site-local` |
+| `transferWpBin` | `wp-cli`, `site-local` | | Tous |
 | `transferWpServerBin` | `wp-cli` (phar, PATH, téléchargement) | Téléchargement réel du phar | Tous (WP-CLI dans le PATH) |
 | `transferWpPreferProject` | `wp-cli` (exécution réelle : valeur calculée une fois, WP-CLI du projet ou phar selon la release, framework sans bundle, entrée standard et code de sortie transmis) | `boot-fs.php` d'un vrai WP-CLI de projet sur un serveur | Non couvert (pas de WP-CLI dans le vendor des projets de test) |
 | `transferWpLastLine` | `wp-cli` | | `10-db-pull`, `30-db-push` (URLs lues) |
@@ -52,13 +53,14 @@ Deux suites complémentaires :
 | `transferWorkdir` | `etat` (purge réelle en local) | Création et purge sur le serveur | `10`, `20`, `30`, `40` (aucun répertoire résiduel, local et distant) |
 | `transferConfirm` | `environnements` | Question posée par le worker et proxifiée vers le master | `10`, `20`, `30` (réponses par stdin, Entrée, `-n`, EOF) |
 | `transferConfirmDiskUsage` | `environnements` | Idem | `20-uploads-pull` (oui, non, `-n`), `41` (transit refusé) |
-| `transferReuseLocalArchive` | `etat` (gzip -t réel) | | `10-db-pull` (réutilisé, tronqué, fenêtre 0), `20-uploads-pull`, `70-collations` |
+| `transferReuseLocalArchive` | `etat` (gzip -t réel, hôte au nom voisin) | | `10-db-pull` (réutilisé, tronqué, fenêtre 0), `20-uploads-pull`, `70-collations` |
 | `transferChoice` | `environnements` | Idem `transferConfirm` | `40-uploads-push` (stratégie), `31` (`Select hosts`) |
 | `transferIsProtected` | `environnements` | | `30`, `40` (production), `61` (repli) |
 | `transferConfirmDestination` | `environnements` | Idem `transferConfirm` | `30-db-push`, `40-uploads-push` (saisie fausse, alias, `-n`, EOF) |
 | `transferSelectEnvs` | `environnements` | Sélecteur d'hôtes de la ligne de commande | `30-db-push` (sélecteur = destination, `--from` exigé en `-n`), `31` (sélecteur requis, comme le dit le README) |
 | `transferAskUploadsStrategy` | `environnements` | | `40-uploads-push` (question, option, option invalide) |
 | `transferSiteUrl` | `wp-cli` | `WP_HOME` et option `home` réels | `10`, `30` (`WP_HOME` réel) |
+| `transferLocalConfigValue`, `transferHasLocalSites`, `transferCheckLocalSite`, `transferCreateDatabaseHint` | `site-local` (base ou URL inattendue, illisible, base absente, hors DDEV) | Base réellement absente | `90-site-local` |
 | `transferSearchReplaceSteps` | `search-replace` | | `10-db-pull`, `30-db-push` (deux passes, https → http) |
 | `transferDbRows` | `search-replace` | Requête réelle par `wp db query` | `60-roles`, `80-multisite` |
 | `transferMultisiteSites` | `multisite` | Tables `site`, `blogs`, `domain_mapping` réelles | `80-multisite` (sans `domain_mapping`) |
@@ -91,6 +93,7 @@ Deux suites complémentaires :
 | `transferPullMinimal` | `uploads` (rsync 3 réel en local : exclusions, plafond, volume annoncé) | rsync réel depuis le serveur, au travers de SSH | Non couvert |
 | `transferHumanBytes` | `rsync` | | Non couvert |
 | `transferProgressTtyOpen`, `transferProgressTtyClose` | `rsync` (terminal simulé par un fichier, terminal absent) | Vrai terminal sous `ddev` | Non couvert (pas de terminal) |
+| `transferLocalUploads`, `transferWarnDefaultUploads` | `site-local` (extraction réelle dans un dossier absent) | | `90-site-local` |
 | `transferUploadsPath` | `uploads` (liens réels en local) | `readlink -f` absent (repli `pwd -P`) | `20`, `40` (liens `current` et `shared` réels ; pas le repli `pwd -P`) |
 | `transferFile` | `rsync` | Deux serveurs distincts | `30-db-push` (même serveur, serveurs distincts) |
 | `transferDbSchemaVersions` | `wp-cli` | `wp eval` réel | `50-deploy` |
