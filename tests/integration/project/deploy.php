@@ -64,3 +64,10 @@ foreach ($knobs as $name => $apply) {
         $apply($value);
     }
 }
+
+// Site local propre à staging (scénario 90-site-local). HDR_LOCAL_DB : base locale visée.
+if (($value = getenv('HDR_LOCAL_DB')) !== false && $value !== '') {
+    host('staging')
+        ->set('transfer_local_env', ['WP_HOME' => 'http://local-b.test', 'DB_NAME' => $value])
+        ->set('transfer_local_uploads_path', 'web/app/uploads-b');
+}

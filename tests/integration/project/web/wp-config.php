@@ -17,6 +17,13 @@ foreach ((array) @file($root_dir . '/.env', FILE_IGNORE_NEW_LINES | FILE_SKIP_EM
 }
 
 $hdr_get = static function (string $key, $default = null) use ($hdr_env) {
+    // Comme Dotenv::createImmutable() : une variable d'environnement l'emporte sur le .env.
+    $hdr_value = getenv($key);
+
+    if ($hdr_value !== false) {
+        return $hdr_value;
+    }
+
     return array_key_exists($key, $hdr_env) ? $hdr_env[$key] : $default;
 };
 
