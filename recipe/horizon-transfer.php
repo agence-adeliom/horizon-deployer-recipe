@@ -2162,13 +2162,14 @@ function transferMultisiteSearchReplaceSteps(
 function transferSearchReplace(?Host $env, ?string $fromUrl, ?string $toUrl, ?array $before = null): void
 {
     $imported = transferMultisiteSites($env);
+    $variables = $env === null ? transferLocalEnvPrefix() : '';
 
     if ($imported !== null) {
         $steps = transferMultisiteSearchReplaceSteps($env, $imported, $before, $fromUrl, $toUrl);
 
         if ($steps === null) {
             info('   À lancer à la main, domaine par domaine, du plus long au plus court :');
-            info('   <comment>wp search-replace ANCIEN_DOMAINE NOUVEAU_DOMAINE --all-tables --skip-columns=guid</comment>');
+            info('   <comment>' . $variables . 'wp search-replace ANCIEN_DOMAINE NOUVEAU_DOMAINE --all-tables --skip-columns=guid</comment>');
 
             return;
         }
@@ -2196,7 +2197,7 @@ function transferSearchReplace(?Host $env, ?string $fromUrl, ?string $toUrl, ?ar
             $fromUrl ? 'de destination' : 'de la source',
             transferEnvLabel($env),
         ));
-        info('   À lancer à la main : <comment>wp search-replace ANCIENNE_URL NOUVELLE_URL --all-tables --skip-columns=guid</comment>');
+        info('   À lancer à la main : <comment>' . $variables . 'wp search-replace ANCIENNE_URL NOUVELLE_URL --all-tables --skip-columns=guid</comment>');
 
         return;
     }
@@ -3288,6 +3289,7 @@ desc('Exporte la base distante, la télécharge en .sql.gz à la racine du proje
 task('db:pull', static function (): void {
     transferResetState();
     $from = currentHost();
+    transferUseLocalSite($from);
     $label = $from->getAlias();
 
     info("🌍 Source : <comment>$label</comment> — {{deploy_path}}");
@@ -3322,7 +3324,7 @@ task('db:pull', static function (): void {
         transferSize(null, $localPath),
     ));
 
-    $manual = sprintf('gunzip -c %s | {{transfer_local_prefix}}{{bin/wp_local}} db import -', $localName);
+    $manual = sprintf('gunzip -c %s | {{transfer_local_prefix}}%s db import -', $localName, transferWpBin(null));
 
     if (!testLocally('command -v {{bin/wp_local}} > /dev/null 2>&1')) {
         warning('WP-CLI est introuvable en local : import automatique impossible.');
@@ -3330,6 +3332,8 @@ task('db:pull', static function (): void {
 
         return;
     }
+
+    transferCheckLocalSite();
 
     if (!transferConfirm('Vider la base de données LOCALE et y importer ce dump maintenant ?', false)) {
         info('   Dump conservé, la base locale n\'a pas été touchée.');
@@ -3477,6 +3481,12 @@ desc('Copie la base d\'un environnement vers un autre : dep db:push staging --fr
 task('db:push', static function (): void {
     transferResetState();
     [$from, $to] = transferSelectEnvs('la base de données');
+    // Le site local n'intervient que s'il est la source : c'est alors celui de la destination.
+    transferUseLocalSite($from === null ? $to : null);
+
+    if ($from === null) {
+        transferCheckLocalSite();
+    }
 
     info(sprintf(
         '📋 Base de données : <comment>%s</comment> → <comment>%s</comment>%s',

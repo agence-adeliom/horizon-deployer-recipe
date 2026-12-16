@@ -144,3 +144,122 @@ cas('transferCheckLocalSite : DB_NAME non déclaré, avertissement', static func
     transferCheckLocalSite();
     contient('base par défaut nommée', sortie(), 'DB_NAME n\'est pas déclaré dans transfer_local_env : la base locale visée est « db ».');
 });
+
+/**
+ * Marque A (site par défaut) et marque B (variables et uploads locaux), en hôtes localhost() avec
+ * WordPress installé. $base : base que WP-CLI lit en local.
+ *
+ * @return array{0: Host\Host, 1: Host\Host}
+ */
+function siteLocalMarques(string $base = 'marque_b', array $config = array()): array
+{
+    $a = hoteLocal('marque-a');
+    $b = hoteLocal('marque-b', $config + array(
+        'transfer_local_env' => siteLocalVariables(),
+        'transfer_local_uploads_path' => 'web/app/uploads-marque-b',
+    ));
+
+    Shell::quand('/core is-installed/', '+dep-installed');
+    Shell::quand('/cmd-dump/', '1');
+    Shell::quand('/config get WP_HOME/', 'https://a.test', $a->getAlias());
+    Shell::quand('/config get WP_HOME/', 'https://b.test', $b->getAlias());
+    Shell::quand("/WP_HOME='https:\\/\\/marque-b\\.ddev\\.site'.* config get WP_HOME/", 'https://marque-b.ddev.site', 'local');
+    Shell::quand('/config get WP_HOME/', 'https://marque-a.ddev.site', 'local');
+    Shell::quand('/config get DB_NAME/', $base, 'local');
+    Shell::quand('/config get DB_NAME/', 'distante');
+    Shell::quand('/^du /', '1M');
+    Shell::quand('/command -v wp/', '+true');
+
+    return array($a, $b);
+}
+
+/** Commandes WP-CLI locales, sans la recherche du binaire. */
+function siteLocalWp(): array
+{
+    return array_values(array_filter(Shell::commandes('local'), static function (string $commande): bool {
+        return preg_match('/\bwp (db|config|core|cli|search-replace|option|post|acorn) /', $commande) === 1;
+    }));
+}
+
+cas('db:pull : tout le local vise le site de l\'hôte', static function (): void {
+    list(, $b) = siteLocalMarques('marque_b', array('transfer_before_import' => array('acorn avant'), 'transfer_after_import' => array('acorn apres')));
+    entree(array(), true, array('y', 'y'));
+    tache('db:pull', $b);
+
+    $commandes = siteLocalWp();
+    $texte = implode("\n", $commandes);
+    foreach (array('db clean', 'db import', 'config get DB_NAME', 'acorn avant', 'acorn apres') as $attendue) {
+        contient($attendue, $texte, 'wp ' . $attendue);
+    }
+    verifie('aucune commande sans les variables', array_values(array_filter($commandes, static function (string $c): bool {
+        return substr_count($c, "DB_NAME='marque_b' wp ") !== preg_match_all('/\bwp (db|config|core|cli|search-replace|option|post|acorn) /', $c);
+    })), array());
+    contient('réécriture vers l\'URL de la marque', $texte, "search-replace 'https://b.test' 'https://marque-b.ddev.site'");
+    contient('site annoncé', sortie(), 'base marque_b, URL https://marque-b.ddev.site');
+
+    foreach (Shell::commandes($b->getAlias()) as $commande) {
+        absent('rien sur la source', $commande, 'env WP_ENV');
+    }
+});
+
+cas('db:pull : commandes manuelles avec les variables', static function (): void {
+    list(, $b) = siteLocalMarques();
+    $prefixe = "env WP_ENV='marque-b' WP_HOME='https://marque-b.ddev.site' DB_NAME='marque_b' wp ";
+
+    tache('db:pull', $b);
+    contient('import manuel', sortie(), '.sql.gz | ddev exec ' . $prefixe . 'db import -');
+
+    entree(array(), true, array('y', 'n'));
+    tache('db:pull', $b);
+    contient('réécriture manuelle', sortie(), 'ddev exec ' . $prefixe . 'search-replace');
+});
+
+cas('transferSearchReplace : URL inconnue, commande générique avec les variables', static function (): void {
+    list(, $b) = siteLocalMarques();
+    transferUseLocalSite($b);
+    transferSearchReplace(null, null, 'https://marque-b.ddev.site');
+    contient('avec variables', sortie(), "DB_NAME='marque_b' wp search-replace ANCIENNE_URL NOUVELLE_URL");
+
+    transferUseLocalSite(null);
+    transferSearchReplace(null, null, 'https://marque-b.ddev.site');
+    contient('sans variables, inchangée', sortie(), 'À lancer à la main : wp search-replace ANCIENNE_URL');
+});
+
+cas('db:pull : autre base lue, arrêt avant l\'import', static function (): void {
+    list(, $b) = siteLocalMarques('db');
+    entree(array(), true, array('y', 'y'));
+    leve('arrêt', static function () use ($b): void {
+        tache('db:pull', $b);
+    }, \RuntimeException::class, 'Site local inattendu');
+    aucuneCommande('base intacte', '/db (clean|import)/');
+    contient('dump conservé et annoncé', sortie(), 'Dump récupéré');
+    aucuneCommande('dump non supprimé', '/^rm -f /');
+});
+
+cas('db:push depuis le local : réglages de --to, pas de l\'hôte courant', static function (): void {
+    list($a, $b) = siteLocalMarques();
+    entree(array('from' => 'local', 'to' => $b->getAlias()), true, array('y', 'n'));
+    tache('db:push', $a);
+    $export = Shell::appel('/db export .*\/db\.sql/');
+    verifie('export local', $export['env'] ?? null, 'local');
+    contient('base de la marque B', $export['commande'] ?? '', "DB_NAME='marque_b' wp db export");
+    contient('réécriture depuis l\'URL locale de la marque', sortie(), "wp search-replace 'https://marque-b.ddev.site' 'https://b.test'");
+});
+
+cas('db:push depuis le local : autre base lue, arrêt avant toute question', static function (): void {
+    list($a, $b) = siteLocalMarques('db');
+    entree(array('from' => 'local', 'to' => $b->getAlias()), true, array('y', 'y'));
+    leve('arrêt', static function () use ($a): void {
+        tache('db:push', $a);
+    }, \RuntimeException::class, 'Site local inattendu');
+    aucuneCommande('aucun export ni import', '/db (export|clean|import)/');
+    absent('aucune question', sortie(), 'Écraser les données');
+});
+
+cas('db:push entre deux hôtes distants : variables ignorées', static function (): void {
+    list($a, $b) = siteLocalMarques('db');
+    entree(array('from' => $a->getAlias(), 'to' => $b->getAlias()), true, array('y', 'y'));
+    tache('db:push', $b);
+    vrai('import fait', Shell::appel('/db import/') !== null);
+    aucuneCommande('aucune variable', '/env WP_ENV/');
+});
