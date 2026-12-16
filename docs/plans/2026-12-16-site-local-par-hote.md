@@ -31,7 +31,7 @@
 
 ---
 
-### Tâche 1 : réglages, hôte de référence et injection
+### Task 1 : réglages, hôte de référence et injection
 
 **Fichiers :** `recipe/horizon-transfer.php` (réglages après `uploads_path`, fonctions avant `transferWpBin()`), `tests/run.php`, nouveau `tests/unit/site-local.test.php`, `tests/COUVERTURE.md`.
 
@@ -55,7 +55,7 @@
 - [ ] **Étape 4 :** `php tests/run.php` : 0 échec.
 - [ ] **Étape 5 :** commit `feat: variables d'environnement locales par hôte`.
 
-### Tâche 2 : contrôle du site local
+### Task 2 : contrôle du site local
 
 **Fichiers :** `recipe/horizon-transfer.php` (après `transferSiteUrl()`), `tests/unit/site-local.test.php`, `tests/COUVERTURE.md`.
 
@@ -73,7 +73,7 @@
 - [ ] **Étape 4 :** `php tests/run.php` : 0 échec.
 - [ ] **Étape 5 :** commit `feat: contrôle de la base et de l'URL locales avant écriture`.
 
-### Tâche 3 : `db:pull` et `db:push`
+### Task 3 : `db:pull` et `db:push`
 
 **Fichiers :** `recipe/horizon-transfer.php` (les deux tâches, les suggestions `wp search-replace` de `transferSearchReplace()`), `tests/unit/site-local.test.php`.
 
@@ -90,7 +90,7 @@
 - [ ] **Étape 4 :** `php tests/run.php` : 0 échec.
 - [ ] **Étape 5 :** commit `feat: db:pull et db:push visent le site local de l'hôte`.
 
-### Tâche 4 : uploads
+### Task 4 : uploads
 
 **Fichiers :** `recipe/horizon-transfer.php` (`transferUploadsPath()`, `uploads:pull`, `uploads:push`), `tests/unit/site-local.test.php`, `tests/COUVERTURE.md`.
 
@@ -107,7 +107,7 @@
 - [ ] **Étape 4 :** `php tests/run.php` : 0 échec.
 - [ ] **Étape 5 :** commit `feat: dossier local des uploads par hôte`.
 
-### Tâche 5 : réutilisation limitée au bon hôte
+### Task 5 : réutilisation limitée au bon hôte
 
 **Fichiers :** `recipe/horizon-transfer.php` (`transferReuseLocalArchive()`), `tests/unit/etat.test.php` (ajout d'un cas seulement).
 
@@ -119,7 +119,7 @@ La signature reste `transferReuseLocalArchive(string $pattern, string $subject):
 - [ ] **Étape 4 :** `php tests/run.php` : 0 échec.
 - [ ] **Étape 5 :** commit `fix: ne plus proposer le dump d'un autre hôte au nom voisin`.
 
-### Tâche 6 : preuve de non-régression et intégration
+### Task 6 : preuve de non-régression et intégration
 
 **Fichiers :** nouveau `tests/integration/scenarios/90-site-local.sh`, `tests/integration/docker/db-init.sql`, `tests/integration/project/deploy.php`. Script de comparaison hors dépôt.
 
@@ -128,7 +128,7 @@ La signature reste `transferReuseLocalArchive(string $pattern, string $subject):
 - [ ] **Étape 3 :** `tests/integration/run.sh`, puis `DEPLOYER_VERSION=8 tests/integration/run.sh` : tous les scénarios passent.
 - [ ] **Étape 4 :** commit `test: deux sites locaux en intégration`.
 
-### Tâche 7 : documentation et version
+### Task 7 : documentation et version
 
 **Fichiers :** `README.md` (tableau « Configuration », section « Plusieurs sites locaux sur un même code » avec l'exemple de la spec, la création de la base sous DDEV, la condition sur la configuration Bedrock et la mise en garde sur les mots de passe), `CLAUDE.md` (invariants : hôte de référence, injection unique, contrôle avant écriture, réutilisation limitée au bon hôte), `HORIZON_TRANSFER_RECIPE` à `1.15.0`.
 
