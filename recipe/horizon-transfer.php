@@ -90,6 +90,15 @@ set('transfer_backup_dir', '{{deploy_path}}/.dep/backups');
 // set('uploads_path', 'wp-content/uploads');
 set('uploads_path', 'web/app/uploads');
 
+// Site local correspondant à un hôte, quand un même code sert plusieurs sites. À poser
+// hôte par hôte dans l'inventaire ; sans ces clés, rien ne change.
+//   transfer_local_env : variables d'environnement passées aux commandes WP-CLI locales
+//   (WP_ENV, WP_HOME, WP_SITEURL, DB_NAME…). Elles l'emportent sur le .env de Bedrock.
+//   transfer_local_uploads_path : dossier local des uploads, relatif à la racine du
+//   projet. Vide = uploads_path, qui reste dans tous les cas le dossier distant.
+set('transfer_local_env', []);
+set('transfer_local_uploads_path', '');
+
 // Terminal où s'affichent les compteurs sur une seule ligne (simulations et transferts
 // rsync lancés depuis cette machine). Deployer relaie la sortie des tâches ligne par
 // ligne et ne sait pas réécrire une ligne en place : le compteur écrit donc directement
@@ -498,9 +507,117 @@ function transferTest(?Host $env, string $command): bool
     return trim(transferWpRun($env, "if $command; then echo +true; fi")) === '+true';
 }
 
+/**
+ * Site local visé par la tâche en cours : lu, ou remplacé si $site est fourni.
+ *
+ * Une variable statique suffit : elle ne sert qu'à l'intérieur d'une tâche, donc d'un
+ * processus. Chaque tâche de transfert la fixe au début, ce qui efface celle d'avant.
+ *
+ * @return array{env: array<string, string>, uploads: string}
+ */
+function transferLocalSite(?array $site = null): array
+{
+    static $current = ['env' => [], 'uploads' => ''];
+
+    if ($site !== null) {
+        $current = $site;
+    }
+
+    return $current;
+}
+
+/**
+ * Fixe le site local de la tâche d'après l'hôte distant concerné : la source d'un pull,
+ * la destination d'un push, qui n'est pas forcément l'hôte courant (--to). null : site
+ * local par défaut.
+ */
+function transferUseLocalSite(?Host $host): void
+{
+    $site = ['env' => [], 'uploads' => ''];
+
+    if ($host !== null) {
+        on($host, static function () use (&$site): void {
+            $site = [
+                'env' => transferValidateLocalEnv(get('transfer_local_env', [])),
+                'uploads' => trim((string) get('transfer_local_uploads_path', '')),
+            ];
+        });
+    }
+
+    transferLocalSite($site);
+}
+
+/**
+ * Contrôle et convertit {{transfer_local_env}}. Fonction pure.
+ *
+ * Une valeur contenant « {{ » est refusée : Deployer la remplacerait dans la commande,
+ * selon l'hôte courant.
+ *
+ * @param mixed $values
+ * @return array<string, string>
+ */
+function transferValidateLocalEnv($values): array
+{
+    if (!is_array($values)) {
+        throw new \InvalidArgumentException('transfer_local_env doit être une liste de variables « NOM: valeur ».');
+    }
+
+    $env = [];
+
+    foreach ($values as $name => $value) {
+        if (preg_match('/^[A-Za-z_][A-Za-z0-9_]*$/D', (string) $name) !== 1) {
+            throw new \InvalidArgumentException(sprintf('transfer_local_env : nom de variable invalide « %s ».', $name));
+        }
+
+        if (is_bool($value)) {
+            $value = $value ? 'true' : 'false';
+        }
+
+        if (!is_scalar($value) || strpos((string) $value, '{{') !== false) {
+            throw new \InvalidArgumentException(sprintf(
+                'transfer_local_env : valeur invalide pour « %s » (texte ou nombre attendu, sans « {{ »).',
+                $name,
+            ));
+        }
+
+        $env[$name] = (string) $value;
+    }
+
+    return $env;
+}
+
+/**
+ * @return array<string, string>
+ */
+function transferLocalEnv(): array
+{
+    return transferLocalSite()['env'];
+}
+
+/**
+ * Préfixe des commandes WP-CLI locales : « env NOM='valeur' … », ou vide. `env` et non
+ * une affectation nue, que `ddev exec` prendrait pour le nom de la commande.
+ */
+function transferLocalEnvPrefix(): string
+{
+    $env = transferLocalEnv();
+
+    if ($env === []) {
+        return '';
+    }
+
+    $prefix = 'env ';
+
+    foreach ($env as $name => $value) {
+        $prefix .= $name . '=' . escapeshellarg($value) . ' ';
+    }
+
+    return $prefix;
+}
+
 function transferWpBin(?Host $env): string
 {
-    return $env === null ? '{{bin/wp_local}}' : '{{bin/wp}}';
+    return $env === null ? transferLocalEnvPrefix() . '{{bin/wp_local}}' : '{{bin/wp}}';
 }
 
 /**
@@ -6391,7 +6508,8 @@ function assetsBuildDir(string $themeDir): string
  * Deux processus écrivent sur le terminal : ce script, directement, et le maître de
  * Deployer, qui relaie les lignes du worker avec un décalage (relève toutes les 30 ms) puis
  * efface à partir du curseur ([K) avant d'écrire. Chaque ligne d'état ramène donc le
- * curseur en colonne 0 ( final) : une ligne relayée la remplace au lieu de s'y accoler.
+ * curseur en colonne 0 (
+ final) : une ligne relayée la remplace au lieu de s'y accoler.
  * La première ligne d'état attend une seconde, le temps que le maître relaie la ligne
  * `info` écrite juste avant l'étape.
  */

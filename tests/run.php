@@ -60,6 +60,11 @@ foreach (Suite::$tests as $test) {
     $exception = null;
     $saute = null;
 
+    // Absente des recipes antérieurs à 1.15.0, que HORIZON_TESTS_RECIPE peut désigner.
+    if (function_exists('Deployer\\transferUseLocalSite')) {
+        transferUseLocalSite(null);
+    }
+
     try {
         ($test['fn'])();
     } catch (TestSaute $e) {
