@@ -203,9 +203,9 @@ cas('transferRsync : paliers de 10 % et bilan --stats traduit (exécution réell
     )));
     Shell::quand('/--info=progress2/', rsyncSimule('cat ' . escapeshellarg($fichier), $capture));
 
-    transferRsync($prod, '/p/', $staging, '/s/');
+    transferRsync($prod, '/p/', $staging, '/s/', array(), 0);
     $sortie = (string) $capture;
-    contient('premier palier', $sortie, '… 5% transférés (1.00K, 1.00MB/s, reste 0:00:09)');
+    contient('premier palier', $sortie, '… 5% transférés (1.00K, 1.00MB/s)');
     contient('palier suivant', $sortie, '… 15% transférés');
     absent('moins de 10 points d\'écart : ignoré', $sortie, '12%');
     contient('100 %', $sortie, '… 100% transférés');
@@ -218,6 +218,76 @@ cas('transferRsync : paliers de 10 % et bilan --stats traduit (exécution réell
     leve('rsync en échec : exception (pipefail)', static function () use ($prod, $staging): void {
         transferRsync($prod, '/p/', $staging, '/s/');
     }, \RuntimeException::class);
+});
+
+cas('transferRsync : pourcentage et temps restant d\'après le volume à copier (exécution réelle du script)', static function (): void {
+    list($prod, $staging) = rsyncMemeServeur();
+    $capture = null;
+    // rsync compte les fichiers écartés (4 %) et donne le temps écoulé à la place du temps restant.
+    $rsync = "{ sleep 2; printf '%s\\r' '  999   0%  1.00MB/s  0:00:00' '  325.44M   4%   10.61MB/s    0:00:29' '  1.60G  20%   10.61MB/s    0:02:30' '  1.70G  21%   10.61MB/s    0:02:31'; }";
+    Shell::quand('/--info=progress2/', rsyncSimule($rsync, $capture));
+
+    transferRsync($prod, '/p/', $staging, '/s/', array(), 1600000000);
+    $sortie = (string) $capture;
+    contient('octets sans unité', $sortie, '… 0% transférés (999, 1.00MB/s)');
+    verifie('20 % et temps restant calculé', preg_match('#… 20% transférés \(325\.44M, 10\.61MB/s, reste 0:00:(08|12)\)#', $sortie), 1);
+    contient('100 % à la fin', $sortie, '… 100% transférés (1.60G, 10.61MB/s, reste 0:00:00)');
+    absent('jamais au-delà de 100 %', $sortie, '106%');
+    absent('temps écoulé de rsync ignoré', $sortie, '0:00:29');
+});
+
+cas('transferRsync : tailles de rsync avec ou sans décimales (exécution réelle du script)', static function (): void {
+    list($prod, $staging) = rsyncMemeServeur();
+    $capture = null;
+    $tailles = array('300.00K' => 300000, '300K' => 300000, '1.6M' => 1600000, '1,60M' => 1600000, '2G' => 2000000000, '1.05T' => 1050000000000, '1,234' => 1234, '999' => 999, '300KB' => 300000, '325.4MB' => 325400000, '999B' => 999);
+
+    foreach ($tailles as $affichee => $octets) {
+        Shell::reinitialiser();
+        Shell::quand('/--info=progress2/', rsyncSimule("printf '%s\\r' '  $affichee   4%   10.61MB/s    0:00:29'", $capture));
+        transferRsync($prod, '/p/', $staging, '/s/', array(), $octets * 2);
+        contient((string) $affichee, (string) $capture, "… 50% transférés ($affichee, 10.61MB/s)");
+    }
+
+    Shell::reinitialiser();
+    Shell::quand('/--info=progress2/', rsyncSimule("printf '%s\\r' '  300KiB   4%   10.61MB/s    0:00:29'", $capture));
+    transferRsync($prod, '/p/', $staging, '/s/', array(), 600000);
+    contient('écriture inconnue : quantité sans pourcentage', (string) $capture, '… 300KiB transférés (10.61MB/s, en 0:00:0');
+});
+
+cas('transferRsync : dossier au volume inconnu, aucun pourcentage ; fichier seul, celui de rsync', static function (): void {
+    list($prod, $staging) = rsyncMemeServeur();
+    $capture = null;
+    Shell::quand('/--info=progress2/', rsyncSimule("printf '%s\\r' '  325.44M   4%   10.61MB/s    0:00:29'", $capture));
+
+    transferRsync($prod, '/p/', $staging, '/s/');
+    verifie('dossier : quantité et temps écoulé', preg_match('#… 325\.44M transférés \(10\.61MB/s, en 0:00:0\d\)#', (string) $capture), 1);
+    absent('dossier : pas de pourcentage', (string) $capture, '%');
+
+    transferRsync($prod, '/p/dump.sql.gz', $staging, '/s/dump.sql.gz');
+    contient('fichier seul', (string) $capture, '… 4% transférés (325.44M, 10.61MB/s)');
+});
+
+cas('transferRsync : 100 % à la fin malgré les fichiers écartés (rsync réel)', static function (): void {
+    if (!rsync3()) {
+        saute('rsync 3 absent');
+    }
+    $capture = null;
+    Shell::quand('/--info=progress2/', static function (array $appel) use (&$capture): string {
+        return $capture = Shell::bash($appel['commande']);
+    });
+    Shell::$reel = true;
+    $d = dossierTemporaire();
+    mkdir("$d/a");
+    file_put_contents("$d/a/petit.jpg", str_repeat('x', 300000));
+    file_put_contents("$d/a/gros.zip", str_repeat('x', 5000000));
+    $options = array('--max-size=1M');
+
+    $apercu = transferRsyncPreview(null, "$d/a/", null, "$d/b/", array_merge($options, array('--stats')));
+    verifie('volume à copier', $apercu['bytes'] ?? null, 300000);
+    transferRsync(null, "$d/a/", null, "$d/b/", $options, $apercu['bytes']);
+    // « 300.00K » ou « 300KB » selon la version de rsync.
+    verifie('100 %', preg_match('#… 100% transférés \(300(\.0+)?KB?,#', (string) $capture), 1);
+    vrai('gros fichier écarté', !is_file("$d/b/gros.zip"));
 });
 
 cas('transferProgressTtyOpen : ouverture testée, réglage vide = jamais de terminal', static function (): void {
@@ -243,9 +313,9 @@ cas('transferRsync : avec un terminal, compteur sur une ligne au lieu des palier
     )));
     Shell::quand('/--info=progress2/', rsyncSimule('cat ' . escapeshellarg($fichier), $capture));
 
-    transferRsync($prod, '/p/', $staging, '/s/');
+    transferRsync($prod, '/p/', $staging, '/s/', array(), 0);
     $ecrit = (string) file_get_contents($tty);
-    contient('progression sur le terminal', $ecrit, "\r      … 5% transférés (1.00K, 1.00MB/s, reste 0:00:09)");
+    contient('progression sur le terminal', $ecrit, "\r      … 5% transférés (1.00K, 1.00MB/s)");
     contient('100 % sur le terminal', $ecrit, '… 100% transférés');
     verifie('ligne effacée à la fin', substr($ecrit, -4), "\r\033[K");
     absent('aucun palier en lignes', (string) $capture, 'transférés (');

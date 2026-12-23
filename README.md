@@ -1381,7 +1381,9 @@ Exemple ci-dessus : projets Horizon utilisant le champ « Texte chiffré » avec
 - **Progression.** La barre de Deployer s'appuie sur le compteur `to-chk` de `rsync`, que
   celui-ci n'émet qu'à la toute fin pour un fichier unique. Le recipe utilise donc
   `--info=progress2`, convertit les `\r` en lignes et n'en affiche qu'une par palier de
-  10 %. Les opérations longues sans sortie (export SQL, `tar`) affichent la taille du
+  10 %. Le pourcentage de `rsync` compte aussi les fichiers qu'il ne copie pas (déjà à
+  jour, ou écartés par `--minimal`) : le recipe le recalcule d'après le volume annoncé par
+  la simulation, ainsi que le temps restant. Les opérations longues sans sortie (export SQL, `tar`) affichent la taille du
   fichier en cours d'écriture et le temps écoulé, sur une seule ligne mise à jour chaque
   seconde. Pour un fichier écrit sur un serveur, une seconde session SSH lit cette taille.
   Sans terminal, ou si cette session ne s'ouvre pas, une ligne s'affiche toutes les
