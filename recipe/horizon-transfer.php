@@ -65,7 +65,7 @@ use Symfony\Component\Console\Output\OutputInterface;
 // donc la redéclaration est fatale avant même qu'un `if (defined(...)) return;`
 // n'ait pu s'exécuter. La constante ci-dessous sert donc de marqueur de version,
 // utile pour tester la présence du recipe depuis un deploy.php.
-define('HORIZON_TRANSFER_RECIPE', '1.16.1');
+define('HORIZON_TRANSFER_RECIPE', '1.16.2');
 
 /*
 |--------------------------------------------------------------------------
@@ -1288,8 +1288,33 @@ function transferHumanBytes(int $bytes): string
     return preg_replace('/,0$/', '', $number) . ' ' . $units[$unit];
 }
 
-function transferRsync(?Host $from, string $fromPath, ?Host $to, string $toPath, array $extraOptions = []): void
-{
+/**
+ * Lance rsync en affichant sa progression.
+ *
+ * Le pourcentage de --info=progress2 porte sur TOUS les fichiers de la source, y compris
+ * ceux que rsync ne copie pas (déjà à jour, écartés par --max-size) : 10 Mo à copier sur
+ * 100 finissent à 10 %. $totalBytes, le volume réellement à copier (« bytes » de
+ * transferRsyncPreview()), sert donc de base au calcul :
+ * - un volume : pourcentage calculé ici ;
+ * - 0 : tout est à copier, le pourcentage de rsync est juste ;
+ * - null : inconnu. Celui de rsync ne sert que pour un fichier seul ; pour un dossier
+ *   (slash final), aucun pourcentage n'est affiché.
+ *
+ * Le temps restant est toujours calculé ici : à la fin de chaque fichier, rsync écrit à
+ * sa place le temps écoulé, seul visible quand les fichiers sont petits.
+ */
+function transferRsync(
+    ?Host $from,
+    string $fromPath,
+    ?Host $to,
+    string $toPath,
+    array $extraOptions = [],
+    ?int $totalBytes = null
+): void {
+    if ($totalBytes === null && substr($fromPath, -1) !== '/') {
+        $totalBytes = 0;
+    }
+
     // --no-inc-recursive : rsync connaît la taille totale dès le départ, sans quoi
     // le pourcentage serait faux tant que le parcours des fichiers n'est pas fini.
     $options = array_merge(['-a', '--no-inc-recursive', '--info=progress2', '--human-readable', '--stats'], $extraOptions);
@@ -1305,16 +1330,52 @@ function transferRsync(?Host $from, string $fromPath, ?Host $to, string $toPath,
         set -o pipefail
         :RSYNC: | {
             dep_last=-100
+            dep_total=:TOTAL:
+            dep_start=$SECONDS
         :TTY_OPEN:
             while IFS= read -r -d $'\r' dep_line; do
                 set -- $dep_line
                 dep_pct=${2%\%}
                 case $dep_pct in (*[!0-9]*|'') continue;; esac
+                dep_time=$((SECONDS - dep_start))
+                if [ -z "$dep_total" ]; then
+                    # Volume inconnu : ni pourcentage ni temps restant. Sans terminal,
+                    # un palier toutes les 30 secondes.
+                    dep_step=$((dep_time / 3))
+                    printf -v dep_text '%s transférés (%s, en %d:%02d:%02d)' "$1" "$3" \
+                        $((dep_time / 3600)) $((dep_time % 3600 / 60)) $((dep_time % 60))
+                else
+                    if [ "$dep_total" -gt 0 ]; then
+                        # 325.44M → 325440000 : --human-readable compte en milliers, avec
+                        # toujours deux décimales derrière une unité.
+                        dep_done=${1//[.,]/}
+                        case $1 in
+                            *K) dep_mult=10 ;;
+                            *M) dep_mult=10000 ;;
+                            *G) dep_mult=10000000 ;;
+                            *T) dep_mult=10000000000 ;;
+                            *) dep_mult=1 ;;
+                        esac
+                        dep_done=${dep_done%[KMGT]}
+                        case $dep_done in (*[!0-9]*|'') continue;; esac
+                        dep_done=$((10#$dep_done * dep_mult))
+                        dep_pct=$((dep_done * 100 / dep_total))
+                        if [ "$dep_pct" -gt 100 ]; then dep_pct=100; fi
+                    fi
+                    dep_step=$dep_pct
+                    printf -v dep_text '%d%% transférés (%s, %s' "$dep_pct" "$1" "$3"
+                    if [ "$dep_pct" -gt 0 ] && [ "$dep_time" -gt 0 ]; then
+                        dep_left=$((dep_time * (100 - dep_pct) / dep_pct))
+                        printf -v dep_text '%s, reste %d:%02d:%02d' "$dep_text" \
+                            $((dep_left / 3600)) $((dep_left % 3600 / 60)) $((dep_left % 60))
+                    fi
+                    dep_text="$dep_text)"
+                fi
                 if [ -n "$dep_tty" ]; then
-                    printf '\r      … %s transférés (%s, %s, reste %s)\033[K' "$2" "$1" "$3" "$4" >&3
-                elif [ "$dep_pct" -ge "$((dep_last + 10))" ]; then
-                    dep_last=$dep_pct
-                    printf '   … %s transférés (%s, %s, reste %s)\n' "$2" "$1" "$3" "$4"
+                    printf '\r      … %s\033[K' "$dep_text" >&3
+                elif [ "$dep_step" -ge "$((dep_last + 10))" ]; then
+                    dep_last=$dep_step
+                    printf '   … %s\n' "$dep_text"
                 fi
             done
         :TTY_CLOSE:
@@ -1332,6 +1393,7 @@ function transferRsync(?Host $from, string $fromPath, ?Host $to, string $toPath,
         SH,
         [
             ':RSYNC:' => $rsync,
+            ':TOTAL:' => $totalBytes === null ? '' : (string) $totalBytes,
             ':TTY_OPEN:' => transferProgressTtyOpen(),
             ':TTY_CLOSE:' => transferProgressTtyClose(),
         ],
@@ -3435,7 +3497,7 @@ function transferPullMinimal(Host $from, string $remoteUploads, string $uploads)
     // Créé après la confirmation seulement : en -n ou après un « non », rien n'est
     // écrit. La simulation n'en a pas besoin, rsync accepte une destination absente.
     runLocally('mkdir -p ' . escapeshellarg($localUploads));
-    transferRsync($from, $source, null, $localUploads . '/', $options);
+    transferRsync($from, $source, null, $localUploads . '/', $options, $preview['bytes'] ?? null);
     info(sprintf(
         '✅ Uploads essentiels récupérés : <comment>%d</comment> fichier(s) dans <comment>./%s</comment>',
         $preview['transfer'],
@@ -3869,11 +3931,12 @@ task('uploads:push', static function (): void {
         $syncSource = transferWorkdir(null) . '/uploads/';
         info(sprintf('🚚 Serveurs distincts : <comment>%s</comment> → local...', transferEnvLabel($from)));
         runLocally('mkdir -p ' . escapeshellarg($syncSource));
-        transferRsync($from, $source, null, $syncSource, ['--delete']);
+        // Copie complète vers un dossier vide : le pourcentage de rsync est juste.
+        transferRsync($from, $source, null, $syncSource, ['--delete'], 0);
     }
 
     info('🔍 Simulation avant écriture (aucune modification, progression ci-dessous)...');
-    $preview = transferRsyncPreview($syncFrom, $syncSource, $to, $target, $options, (int) $sourceCount);
+    $preview = transferRsyncPreview($syncFrom, $syncSource, $to, $target, array_merge($options, ['--stats']), (int) $sourceCount);
 
     if ($preview['transfer'] === 0 && $preview['delete'] === 0) {
         info('✅ Rien à faire : la destination est déjà conforme à la source.');
@@ -3901,7 +3964,7 @@ task('uploads:push', static function (): void {
         info('🚚 Synchronisation...');
     }
 
-    transferRsync($syncFrom, $syncSource, $to, $target, $options);
+    transferRsync($syncFrom, $syncSource, $to, $target, $options, $preview['bytes'] ?? null);
 
     invoke('transfer:cleanup');
 
