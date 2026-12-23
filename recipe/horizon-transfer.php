@@ -65,7 +65,7 @@ use Symfony\Component\Console\Output\OutputInterface;
 // donc la redéclaration est fatale avant même qu'un `if (defined(...)) return;`
 // n'ait pu s'exécuter. La constante ci-dessous sert donc de marqueur de version,
 // utile pour tester la présence du recipe depuis un deploy.php.
-define('HORIZON_TRANSFER_RECIPE', '1.15.0');
+define('HORIZON_TRANSFER_RECIPE', '1.16.0');
 
 /*
 |--------------------------------------------------------------------------
@@ -100,7 +100,7 @@ set('transfer_local_env', []);
 set('transfer_local_uploads_path', '');
 
 // Terminal où s'affichent les compteurs sur une seule ligne (simulations et transferts
-// rsync lancés depuis cette machine). Deployer relaie la sortie des tâches ligne par
+// rsync lancés depuis cette machine, exports SQL et archives). Deployer relaie la sortie des tâches ligne par
 // ligne et ne sait pas réécrire une ligne en place : le compteur écrit donc directement
 // sur le terminal. Sans terminal (CI, ssh sans -t), ou à '', retour aux lignes.
 set('transfer_progress_tty', '/dev/tty');
@@ -860,12 +860,159 @@ function transferTryLocally(string $command): ?string
 }
 
 /**
- * Lance une commande longue en tâche de fond et affiche toutes les 5 secondes la
- * taille du fichier en cours d'écriture. Le code de sortie est propagé (`wait`),
- * ce qui évite qu'un export raté passe pour un succès.
+ * Options de connexion SSH calculées par Deployer pour un hôte.
+ * Deployer 8 a renommé connectionOptionsArray() en connectionOptions().
+ *
+ * @return string[]
+ */
+function transferSshOptions(Host $host): array
+{
+    return method_exists($host, 'connectionOptions')
+        ? $host->connectionOptions()
+        : $host->connectionOptionsArray();
+}
+
+/**
+ * Script sh qui réécrit chaque seconde, sur une seule ligne, la taille d'un fichier en
+ * cours d'écriture et le temps écoulé.
+ *
+ * Il tourne jusqu'à ce qu'on l'arrête. Sur un serveur, la fermeture de la connexion
+ * fait échouer printf, d'où le `|| exit 0`. $timeout borne sa durée dans tous les cas.
+ * Chaque mise à jour ramène le curseur en colonne 0 : une ligne relayée par Deployer
+ * remplace alors le compteur au lieu de s'y accoler.
+ */
+function transferWatchScript(string $watchedFile, string $label, int $timeout): string
+{
+    return strtr(
+        <<<'SH'
+        dep_start=$(date +%s)
+        dep_s=0
+        while [ "$dep_s" -lt :TIMEOUT: ]; do
+            sleep 1
+            dep_s=$(( $(date +%s) - dep_start ))
+            dep_size=$(du -h :FILE: 2>/dev/null | cut -f1)
+            printf '\r      … %s %s (%d:%02d)\033[K\r' :LABEL: "${dep_size:-0}" "$((dep_s / 60))" "$((dep_s % 60))" || exit 0
+        done
+        SH,
+        [
+            ':TIMEOUT:' => (string) $timeout,
+            ':FILE:' => escapeshellarg($watchedFile),
+            ':LABEL:' => escapeshellarg($label),
+        ],
+    );
+}
+
+/**
+ * Commande (tableau pour proc_open) qui exécute un script sh sur l'environnement visé,
+ * à côté de la commande suivie par Deployer.
+ *
+ * BatchMode : aucune question ne doit s'afficher pendant l'opération. ControlMaster=no
+ * réutilise la connexion partagée de Deployer sans jamais en devenir le maître : arrêter
+ * le suivi ne peut donc pas couper la commande suivie. Ces options passent en premier,
+ * ssh retenant la première valeur rencontrée.
+ *
+ * @return string[]
+ */
+function transferWatchCommand(?Host $env, string $script): array
+{
+    if (transferIsLocalEndpoint($env)) {
+        return ['sh', '-c', $script];
+    }
+
+    // Pas d'escapeshellarg() : selon la locale, il retire les caractères non ASCII (« … »).
+    $remote = "sh -c '" . str_replace("'", "'\\''", $script) . "'";
+
+    if ($env->has('become') && !empty($env->get('become'))) {
+        $remote = 'sudo -n -H -u ' . escapeshellarg((string) $env->get('become')) . ' ' . $remote;
+    }
+
+    return array_merge(
+        ['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=5', '-o', 'ControlMaster=no'],
+        transferSshOptions($env),
+        [$env->connectionString(), $remote],
+    );
+}
+
+/**
+ * Démarre l'affichage de la taille du fichier sur {{transfer_progress_tty}}, et renvoie
+ * la fonction qui l'arrête et efface la ligne. Renvoie null sans terminal, ou si la
+ * connexion de suivi ne passe pas : l'appelant·e revient alors aux lignes.
+ *
+ * La commande suivie tourne souvent sur un serveur, qui ne voit pas ce terminal, et
+ * Deployer ne relaie sa sortie que ligne par ligne. Un processus local distinct écrit
+ * donc directement sur le terminal. Il est purement décoratif : rien de ce qui lui
+ * arrive ne change le résultat de la commande suivie.
+ */
+function transferWatchStart(?Host $env, string $watchedFile, string $label, int $timeout): ?\Closure
+{
+    $path = trim((string) get('transfer_progress_tty'));
+    $tty = $path === '' ? false : @fopen($path, 'w');
+
+    if ($tty === false) {
+        return null;
+    }
+
+    $start = static function (string $script, $output) use ($env) {
+        $null = ['file', '/dev/null', 'w'];
+
+        return @proc_open(
+            transferWatchCommand($env, $script),
+            [['file', '/dev/null', 'r'], $output ?? $null, $null],
+            $pipes,
+            transferProjectRoot(),
+        );
+    };
+
+    if (!transferIsLocalEndpoint($env)) {
+        $probe = $start('exit 0', null);
+
+        if (!is_resource($probe) || proc_close($probe) !== 0) {
+            fclose($tty);
+
+            return null;
+        }
+    }
+
+    $process = $start(transferWatchScript($watchedFile, $label, $timeout), $tty);
+
+    if (!is_resource($process)) {
+        fclose($tty);
+
+        return null;
+    }
+
+    return static function () use ($process, $tty): void {
+        proc_terminate($process);
+        proc_close($process);
+        fwrite($tty, "\r\033[K");
+        fclose($tty);
+    };
+}
+
+/**
+ * Lance une commande longue sans sortie et affiche la taille du fichier en cours
+ * d'écriture : sur une seule ligne, chaque seconde, avec un terminal
+ * (transferWatchStart()), sinon une ligne toutes les 5 secondes.
+ *
+ * Le code de sortie est propagé dans les deux cas (`wait` pour la tâche de fond), ce qui
+ * évite qu'un export raté passe pour un succès.
  */
 function transferRunWatched(?Host $env, string $command, string $watchedFile, string $label, int $timeout = 7200): void
 {
+    $options = ['timeout' => $timeout, 'real_time_output' => true];
+    $stop = transferWatchStart($env, $watchedFile, $label, $timeout);
+
+    if ($stop !== null) {
+        try {
+            // Sans parenthèses : within() en ajoute, et bash lirait « (( » comme un calcul.
+            transferWpRun($env, $command, $options);
+        } finally {
+            $stop();
+        }
+
+        return;
+    }
+
     $script = strtr(
         <<<'SH'
         ( :COMMAND: ) &
@@ -885,7 +1032,7 @@ function transferRunWatched(?Host $env, string $command, string $watchedFile, st
         ],
     );
 
-    transferWpRun($env, $script, ['timeout' => $timeout, 'real_time_output' => true]);
+    transferWpRun($env, $script, $options);
 }
 
 /**
@@ -958,11 +1105,8 @@ function transferRsyncCommand(?Host $from, string $fromPath, ?Host $to, string $
     if ($sshHost !== null) {
         // rsync retire les quotes en découpant la valeur de -e : les options de
         // connexion calculées par Deployer sont réutilisables telles quelles.
-        // Deployer 8 a renommé connectionOptionsArray() en connectionOptions().
         $options[] = '-e';
-        $options[] = 'ssh ' . implode(' ', method_exists($sshHost, 'connectionOptions')
-            ? $sshHost->connectionOptions()
-            : $sshHost->connectionOptionsArray());
+        $options[] = 'ssh ' . implode(' ', transferSshOptions($sshHost));
     }
 
     $command = 'rsync ' . implode(' ', array_map('escapeshellarg', $options))
@@ -2396,7 +2540,7 @@ function transferDbExport(?Host $env, string $workdir): string
     info('   Base : <comment>' . transferWpRun($env, "$bin config get DB_NAME") . '</comment>');
     info('   Préfixe : <comment>' . transferWpRun($env, "$bin config get table_prefix") . '</comment>');
 
-    info("💾 Export de la base de <comment>$label</comment> (progression toutes les 5s)...");
+    info("💾 Export de la base de <comment>$label</comment>...");
     transferRunWatched(
         $env,
         sprintf('%s db export %s --skip-plugins --skip-themes', $bin, escapeshellarg($dump)),
@@ -3536,7 +3680,7 @@ task('uploads:pull', static function (): void {
         $localName = sprintf('uploads-%s-%s.tar.gz', $label, date('Ymd-His'));
         $localPath = transferProjectRoot() . '/' . $localName;
 
-        info('🗜️  Création de l\'archive sur le serveur (progression toutes les 5s)...');
+        info('🗜️  Création de l\'archive sur le serveur...');
         transferRunWatched(
             $from,
             sprintf('tar -czf %s -C %s .', escapeshellarg($archive), escapeshellarg($remoteUploads)),
@@ -6726,7 +6870,8 @@ function assetsBuildDir(string $themeDir): string
  * Deux processus écrivent sur le terminal : ce script, directement, et le maître de
  * Deployer, qui relaie les lignes du worker avec un décalage (relève toutes les 30 ms) puis
  * efface à partir du curseur ([K) avant d'écrire. Chaque ligne d'état ramène donc le
- * curseur en colonne 0 ( final) : une ligne relayée la remplace au lieu de s'y accoler.
+ * curseur en colonne 0 (
+ final) : une ligne relayée la remplace au lieu de s'y accoler.
  * La première ligne d'état attend une seconde, le temps que le maître relaie la ligne
  * `info` écrite juste avant l'étape.
  */

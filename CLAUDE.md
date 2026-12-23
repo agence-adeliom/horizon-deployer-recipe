@@ -158,6 +158,7 @@ C'est la raison de fond du `false` exigé de **tous** les appelants de `transfer
 - Un hôte déclaré via `localhost()` est une extrémité **locale** pour `rsync` (`transferIsLocalEndpoint()`) : pas de `ssh`, pas de préfixe `hôte:`.
 - La barre de progression de Deployer est inutilisable ici (elle lit le compteur `to-chk`, que `rsync` n'émet qu'à la fin pour un fichier unique). Le recipe utilise `--info=progress2` et lit la sortie avec `read -r -d $'\r'` — **jamais** via un pipe vers `awk`/`tr`, qui bufferisent par blocs et ne restitueraient la progression qu'à la fin.
 - Deployer relaie la sortie des tâches ligne par ligne (le master ajoute un saut de ligne à chaque morceau) : une ligne ne se réécrit jamais par cette voie. Les compteurs sur une ligne (`transferRsync`, `transferRsyncPreview`) écrivent donc sur `{{transfer_progress_tty}}` (défaut `/dev/tty`), ouvert sur le descripteur 3 par `transferProgressTtyOpen()` dans un `if` (jamais d'échec sous `set -e`). Sans terminal, retour aux lignes. Les hôtes de test le désactivent (`''`) pour une sortie identique dans un terminal ou en CI.
+- Exports SQL et archives (`transferRunWatched()`) : la commande tourne souvent sur un serveur, qui ne voit pas le terminal. `transferWatchStart()` lance donc un processus local (`proc_open`, une seconde session `ssh` pour un serveur) dont la sortie est le terminal, arrêté dans un `finally`. Il est décoratif : `BatchMode=yes` (aucune question), `ControlMaster=no` (jamais maître de la connexion partagée, l'arrêter ne coupe pas la commande), session sondée avant. Sans terminal ou sonde en échec : une ligne toutes les 5 s, dans le script de la commande.
 - `--outbuf=L` n'existe qu'à partir de rsync 3.1 et n'est ajouté qu'après détection (`transferRsyncLineBuffered()`) ; il ne convient qu'aux sorties en lignes, pas à la progression séparée par `\r`.
 
 ### Robustesse des scripts shell générés
@@ -166,7 +167,7 @@ Les heredocs et commandes assemblés dans le code obéissent à quatre règles, 
 
 - `set -o pipefail` sur tout pipe (`gunzip -c … | wp db import -` annoncerait sinon un import réussi sur un flux vide) ;
 - `set -e` dans la simulation `rsync`, sans quoi un `rsync` en échec renvoie « 0 fichier à transférer » ;
-- tâche de fond + `wait $pid` dans `transferRunWatched()`, pour propager le code de sortie d'une commande longue dont on surveille la taille du fichier de sortie.
+- tâche de fond + `wait $pid` dans `transferRunWatched()` sans terminal, pour propager le code de sortie d'une commande longue dont on surveille la taille du fichier de sortie.
 
 - `curl -fsS` et jamais `curl -o` seul : sans `-f`, curl écrit la page d'erreur HTTP dans le fichier de destination et rend 0. Le `test -f {{deploy_path}}/.dep/wp-cli.phar` de `transferWpServerBin()` (closure `bin/wp`) accepterait alors définitivement un phar de 14 octets contenant « 404: Not Found ».
 
