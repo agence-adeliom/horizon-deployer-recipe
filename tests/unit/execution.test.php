@@ -138,3 +138,68 @@ cas('transferRunWatched : le code de sortie de la commande est propagé (exécut
         transferRunWatched(null, 'exit 3', "$dossier/g", 'fichier :');
     }, \RuntimeException::class, 'code 3');
 });
+
+cas('transferRunWatched : avec un terminal, taille sur une seule ligne (exécution réelle)', static function (): void {
+    Shell::$reel = true;
+    $dossier = dossierTemporaire();
+    $tty = "$dossier/tty";
+    Suite::$courant->set('transfer_progress_tty', $tty);
+
+    transferRunWatched(null, "echo ok > '$dossier/f'; sleep 3", "$dossier/f", "l'archive :");
+    $ecrit = (string) file_get_contents($tty);
+    verifie('plusieurs mises à jour', preg_match_all("/\r      … l'archive : \\S+ \\(0:0\\d\\)\033\\[K\r/u", $ecrit) >= 2, true);
+    absent('jamais de saut de ligne', $ecrit, "\n");
+    verifie('ligne effacée à la fin', substr($ecrit, -4), "\r\033[K");
+    absent('aucune ligne relayée', Shell::$appels[0]['commande'], 'sleep 5');
+
+    leve('échec propagé', static function () use ($dossier): void {
+        transferRunWatched(null, 'exit 3', "$dossier/g", 'fichier :');
+    }, \RuntimeException::class, 'code 3');
+    verifie('ligne effacée aussi en échec', substr((string) file_get_contents($tty), -4), "\r\033[K");
+});
+
+cas('transferRunWatched : fichier sur un serveur, suivi par une seconde session ssh', static function (): void {
+    $dossier = dossierTemporaire();
+    $tty = "$dossier/tty";
+    Suite::$courant->set('transfer_progress_tty', $tty);
+    file_put_contents("$dossier/archive", 'contenu');
+    // Faux ssh : exécute en local son dernier argument, la commande distante.
+    file_put_contents("$dossier/ssh", "#!/bin/sh\nfor a; do :; done\nexec sh -c \"\$a\"\n");
+    chmod("$dossier/ssh", 0755);
+    $path = (string) getenv('PATH');
+    putenv("PATH=$dossier:$path");
+    $h = hote('staging');
+    Shell::quand('/^tar x$/', static function (): string {
+        sleep(3);
+
+        return '';
+    });
+
+    try {
+        transferRunWatched($h, 'tar x', "$dossier/archive", 'archive :');
+        contient('compteur sur le terminal', (string) file_get_contents($tty), "\r      … archive : ");
+        verifie('commande nue : within() ajoute déjà des parenthèses', Shell::$appels[0]['commande'], 'tar x');
+
+        file_put_contents("$dossier/ssh", "#!/bin/sh\nexit 255\n");
+        transferRunWatched($h, 'tar y', "$dossier/archive", 'archive :');
+    } finally {
+        putenv("PATH=$path");
+    }
+
+    contient('session refusée : retour aux lignes', Shell::$appels[1]['commande'], 'sleep 5');
+    contient('session refusée : la commande tourne', Shell::$appels[1]['commande'], '( tar y ) &');
+});
+
+cas('transferWatchCommand : local, serveur, become', static function (): void {
+    verifie('local : sans ssh', transferWatchCommand(null, 'x'), array('sh', '-c', 'x'));
+
+    $h = hote('staging');
+    $commande = transferWatchCommand($h, "echo '…'");
+    verifie('aucune question, jamais maître', array_slice($commande, 0, 7), array('ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=5', '-o', 'ControlMaster=no'));
+    verifie('hôte', $commande[count($commande) - 2], $h->connectionString());
+    verifie('script intact', end($commande), "sh -c 'echo '\\''…'\\'''");
+
+    $h->set('become', 'www-data');
+    $commande = transferWatchCommand($h, 'x');
+    verifie('become', end($commande), "sudo -n -H -u 'www-data' sh -c 'x'");
+});

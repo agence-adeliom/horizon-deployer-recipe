@@ -1276,7 +1276,7 @@ Surchargeable depuis `deploy.php` ou l'inventaire, **après** le `require_once`.
 | `transfer_update_db` | `true` | Accroche `wp:update-db` à `deploy:success`. À `false`, la tâche ne fait rien, même lancée à la main |
 | `transfer_wp_prefer_project` | `true` | `bin/wp` lance le WP-CLI du projet (`vendor/wp-cli/wp-cli-bundle`) quand la release d'où il est appelé en contient un, le binaire du serveur sinon. À `false`, toujours le binaire du serveur (voir « Quel WP-CLI sur le serveur ? ») |
 | `transfer_wp_php_args` | `-d 'error_reporting=E_ALL & ~E_DEPRECATED & ~E_USER_DEPRECATED'` | Options PHP du `wp-cli.phar` installé par le recipe et du WP-CLI du projet : masque par défaut les notices de dépréciation qu'une bibliothèque ancienne émet à chaque appel WP-CLI sous PHP 8+. `''` pour garder la configuration PHP du serveur. Sans effet quand `wp` est trouvé dans le PATH |
-| `transfer_progress_tty` | `/dev/tty` | Terminal où s'affichent les compteurs sur une seule ligne des transferts rsync, des simulations et du build des assets lancés depuis cette machine. Sans terminal (CI, ssh sans `-t`) ou à `''`, la progression s'affiche en lignes, tous les 10 % (toutes les 15 s pour le build des assets) |
+| `transfer_progress_tty` | `/dev/tty` | Terminal où s'affichent les compteurs sur une seule ligne des transferts rsync, des simulations et du build des assets lancés depuis cette machine, ainsi que des exports SQL et de la création d'archives, serveur compris. Sans terminal (CI, ssh sans `-t`) ou à `''`, la progression s'affiche en lignes, tous les 10 % (toutes les 15 s pour le build des assets, toutes les 5 s pour les exports et archives) |
 | `uploads_pull_minimal_max_size` | `1M` | Plafond de taille par fichier de `uploads:pull --minimal`, au format de `rsync --max-size` (`500K`, `1M`, `1.5M`). `''` pour aucun plafond |
 | `uploads_pull_minimal_exclude` | dossiers de Gravity Forms, des optimiseurs d'images, de WooCommerce, de WPForms et des caches de constructeurs, vidéos et archives | Motifs `rsync --exclude` écartés par `uploads:pull --minimal`. Un `/` initial ancre le motif à la racine des uploads. Le favicon est copié même s'il correspond |
 | `transfer_search_replace_skip_tables` | `*_wf*` | Tables exclues du search-replace (jokers acceptés) |
@@ -1382,7 +1382,10 @@ Exemple ci-dessus : projets Horizon utilisant le champ « Texte chiffré » avec
   celui-ci n'émet qu'à la toute fin pour un fichier unique. Le recipe utilise donc
   `--info=progress2`, convertit les `\r` en lignes et n'en affiche qu'une par palier de
   10 %. Les opérations longues sans sortie (export SQL, `tar`) affichent la taille du
-  fichier en cours d'écriture toutes les 5 secondes.
+  fichier en cours d'écriture et le temps écoulé, sur une seule ligne mise à jour chaque
+  seconde. Pour un fichier écrit sur un serveur, une seconde session SSH lit cette taille.
+  Sans terminal, ou si cette session ne s'ouvre pas, une ligne s'affiche toutes les
+  5 secondes.
 - **Symlinks.** Côté distant, `current` pointe vers la release et `uploads` (shared dir)
   vers `shared/`. `find` et `du` ne descendent pas dans un symlink passé en point de
   départ et renverraient 0 : le chemin réel est résolu explicitement.

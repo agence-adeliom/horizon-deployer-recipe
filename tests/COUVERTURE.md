@@ -41,6 +41,8 @@ Deux suites complémentaires :
 | `transferSize` | `execution` | | `20-uploads-pull`, `40-uploads-push` (indirect) |
 | `transferTryLocally` | `execution` | | Tous (`bin/wp_local`) |
 | `transferRunWatched` | `execution` (exécution réelle du code de sortie) | Affichage en temps réel au travers de SSH | `10-db-pull`, `30-db-push`, `50-deploy` (export, sauvegardes) |
+| `transferWatchStart`, `transferWatchCommand`, `transferWatchScript` | `execution` (terminal simulé par un fichier, `ssh` simulé par un script) | Seconde session SSH, vrai terminal | Non couvert (pas de terminal) |
+| `transferSshOptions` | `execution`, `rsync` | - | `20-uploads-pull` |
 | `transferRsyncRunHost` | `rsync` | | `40-uploads-push` (même serveur), `41` (transit local) |
 | `transferRsyncLineBuffered` | `rsync` | `rsync --help` d'un serveur réel | `40-uploads-push` (rsync 3.2 réel) |
 | `transferRsyncCommand` | `rsync` | Options `-e` interprétées par rsync et ssh | `10`, `20`, `30`, `40` (vrai ssh `-e`) , `41` (deux serveurs, en deux rsync) |
