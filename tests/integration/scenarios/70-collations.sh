@@ -13,7 +13,7 @@ dump=$(ls "$PROJECT"/db-production-*.sql.gz)
     gunzip -c "$dump"
     printf '%s\n' \
         'CREATE TABLE `wp_hdr_mysql8` (`id` int NOT NULL, `nom` varchar(50) COLLATE utf8mb4_0900_ai_ci DEFAULT NULL, PRIMARY KEY (`id`)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;' \
-        "INSERT INTO \`wp_hdr_mysql8\` VALUES (1,'Élément');"
+        "INSERT INTO \`wp_hdr_mysql8\` VALUES (1,'Élément'),(2,'Members collate the data');"
 } | gzip >"$dump.tmp" && mv "$dump.tmp" "$dump"
 checksum=$(md5sum <"$dump")
 
@@ -31,7 +31,8 @@ assert_success
 assert_contains "$OUT" "Collation réécrite : utf8mb4_0900_ai_ci → utf8mb4_unicode_ci" "réécriture annoncée"
 assert_eq "$(sql local "SELECT option_value FROM wp_options WHERE option_name='hdr_marker'")" production "dump importé"
 assert_eq "$(sql local "SELECT TABLE_COLLATION FROM information_schema.TABLES WHERE TABLE_SCHEMA='local' AND TABLE_NAME='wp_hdr_mysql8'")" utf8mb4_unicode_ci "table importée avec la collation de repli"
-assert_eq "$(sql local "SELECT nom FROM wp_hdr_mysql8")" "Élément" "données intactes"
+assert_eq "$(sql local "SELECT nom FROM wp_hdr_mysql8 WHERE id=1")" "Élément" "données intactes"
+assert_eq "$(sql local "SELECT nom FROM wp_hdr_mysql8 WHERE id=2")" "Members collate the data" "un contenu en anglais ne passe pas pour une collation"
 assert_eq "$(md5sum <"$dump")" "$checksum" "le fichier de dump n'est pas modifié"
 
 finish

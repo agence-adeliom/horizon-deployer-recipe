@@ -27,7 +27,7 @@ function baseDestinationPrete(array $collationsServeur, string $collationsDump, 
     Shell::quand('/SHOW COLLATION/', implode("\n", array_map(static function (string $c): string {
         return "$c\tutf8mb4\t45\t\tYes\t1";
     }, $collationsServeur)));
-    Shell::quand('/^gunzip -c .* \| grep -oiE/', $collationsDump);
+    Shell::quand('/^gunzip -c .* \| grep -aoiE/', $collationsDump);
 }
 
 cas('transferSupportedCollations', static function (): void {
@@ -56,6 +56,41 @@ cas('transferDumpCollations : vrai gunzip | grep | sed sur un dump', static func
     verifie('délai', Shell::$appels[0]['timeout'], 1800);
 
     verifie('dump sans collation', transferDumpCollations(null, baseDump('SELECT 1;')), array());
+});
+
+cas('transferDumpCollations : le texte des contenus n\'est pas une collation', static function (): void {
+    Shell::$reel = true;
+    $dump = baseDump(implode("\n", array(
+        'CREATE TABLE `a` (',
+        '  `x` text COLLATE utf8mb4_unicode_ci',
+        ') ENGINE=InnoDB DEFAULT CHARSET=utf8 COLLATE=utf8_bin;',
+        "INSERT INTO `a` VALUES ('Members collate the data.\\nThey collate it. \x80'),('collate all');",
+        // Un enregistrement par ligne, comme certaines versions de mariadb-dump.
+        'INSERT INTO `a` VALUES',
+        "('collate these'),",
+        "('collate those');",
+        "REPLACE INTO `a` VALUES ('collate them');",
+    )));
+
+    $collations = transferDumpCollations(null, $dump);
+    sort($collations);
+    verifie('collations des tables seulement', $collations, array('utf8_bin', 'utf8mb4_unicode_ci'));
+});
+
+cas('transferDbImport : --fix-collations laisse les données intactes (exécution réelle)', static function (): void {
+    Shell::$reel = true;
+    $recu = dossierTemporaire() . '/recu.sql';
+    Suite::$courant->set('bin/wp_local', 'cat > ' . escapeshellarg($recu) . ' #');
+    Shell::quand('/cmd-dump/', '1');
+    Shell::quand('/core is-installed/', '+dep-installed');
+    Shell::quand('/SHOW COLLATION/', "utf8_bin\tutf8\t83\t\tYes\t1");
+    Shell::quand('/db clean/', '');
+    entree(array('fix-collations' => true));
+
+    $donnees = "INSERT INTO `a` VALUES ('s:11:\"utf8mb3_bin\";');\nINSERT INTO `a` VALUES\n('utf8mb3_bin');\n";
+    transferDbImport(null, baseDump("CREATE TABLE `a` (`x` text COLLATE utf8mb3_bin) COLLATE=utf8mb3_bin;\n" . $donnees));
+
+    verifie('tables réécrites, données intactes', file_get_contents($recu), "CREATE TABLE `a` (`x` text COLLATE utf8_bin) COLLATE=utf8_bin;\n" . $donnees);
 });
 
 cas('transferCollationCharsets et transferCollationFallback', static function (): void {
@@ -219,14 +254,14 @@ cas('transferDbImport : collations absentes, --fix-collations', static function 
     Shell::reinitialiser();
     baseDestinationPrete(array('utf8mb4_unicode_ci'), "utf8mb4_0900_ai_ci\n");
     transferDbImport($h, '/x.sql.gz');
-    verifie('réécriture dans le pipe, dump intact', Shell::appel('/^set -o pipefail/')['commande'] ?? null, "set -o pipefail; gunzip -c '/x.sql.gz' | sed -e 's/utf8mb4_0900_ai_ci/utf8mb4_unicode_ci/g' | wp db import - --skip-plugins --skip-themes");
+    verifie('réécriture dans le pipe, dump intact', Shell::appel('/^set -o pipefail/')['commande'] ?? null, "set -o pipefail; gunzip -c '/x.sql.gz' | sed -e '/^INSERT/!{/^REPLACE/!{/^(/!s/utf8mb4_0900_ai_ci/utf8mb4_unicode_ci/g;};}' | wp db import - --skip-plugins --skip-themes");
     contient('avertissement', sortie(), 'Collation réécrite : utf8mb4_0900_ai_ci → utf8mb4_unicode_ci');
 
     Shell::reinitialiser();
     Shell::quand('/cmd-dump/', '1');
     Shell::quand('/core is-installed/', '+dep-installed');
     transferDbImport($h, '/x.sql.gz');
-    aucuneCommande('collations du serveur illisibles : dump non scanné', '/grep -oiE/');
+    aucuneCommande('collations du serveur illisibles : dump non scanné', '/grep -aoiE/');
     uneCommande('import quand même', '/^set -o pipefail.*db import/');
 });
 

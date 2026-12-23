@@ -65,7 +65,7 @@ use Symfony\Component\Console\Output\OutputInterface;
 // donc la redéclaration est fatale avant même qu'un `if (defined(...)) return;`
 // n'ait pu s'exécuter. La constante ci-dessous sert donc de marqueur de version,
 // utile pour tester la présence du recipe depuis un deploy.php.
-define('HORIZON_TRANSFER_RECIPE', '1.16.0');
+define('HORIZON_TRANSFER_RECIPE', '1.16.1');
 
 /*
 |--------------------------------------------------------------------------
@@ -2734,6 +2734,11 @@ function transferSupportedCollations(?Host $env): array
  * avec le temps d'un import, et surtout avec la perte d'une base vidée pour un
  * import qui ne pouvait pas aboutir.
  *
+ * Les lignes de données sont écartées : un contenu en anglais (« collate the data »)
+ * passerait sinon pour une collation « the ». Un dump échappe les sauts de ligne des
+ * valeurs, donc une donnée ne se trouve jamais ailleurs. « ( » : certaines versions de
+ * MariaDB écrivent chaque enregistrement d'un INSERT sur sa propre ligne.
+ *
  * @return string[]
  */
 function transferDumpCollations(?Host $env, string $dumpGz): array
@@ -2742,7 +2747,7 @@ function transferDumpCollations(?Host $env, string $dumpGz): array
     // collation seraient sinon pris pour une substitution de commande.
     $script = strtr(
         <<<'SH'
-        gunzip -c :DUMP: | grep -oiE 'COLLATE[= ]+`?[a-zA-Z0-9_]+' | sed -E 's/.*[= ]`?//' | sort -u || true
+        gunzip -c :DUMP: | LC_ALL=C grep -avE '^(INSERT|REPLACE|\()' | grep -aoiE 'COLLATE[= ]+`?[a-zA-Z0-9_]+' | sed -E 's/.*[= ]`?//' | sort -u || true
         SH,
         [':DUMP:' => escapeshellarg($dumpGz)],
     );
@@ -3139,11 +3144,13 @@ function transferDbImport(?Host $env, string $dumpGz): void
     transferDbDropTables($env);
 
     // La réécriture s'insère dans le pipe : le dump n'est jamais modifié sur disque,
-    // il reste donc réimportable tel quel ailleurs.
+    // il reste donc réimportable tel quel ailleurs. Les lignes de données (voir
+    // transferDumpCollations()) sont laissées intactes : changer la longueur d'un texte
+    // rendrait illisible une valeur sérialisée.
     $filter = '';
 
     foreach ($rewrites as $from => $to) {
-        $filter .= ' -e ' . escapeshellarg(sprintf('s/%s/%s/g', $from, $to));
+        $filter .= ' -e ' . escapeshellarg(sprintf('/^INSERT/!{/^REPLACE/!{/^(/!s/%s/%s/g;};}', $from, $to));
     }
 
     $read = 'gunzip -c ' . escapeshellarg($dumpGz) . ($filter === '' ? '' : " | sed$filter");
