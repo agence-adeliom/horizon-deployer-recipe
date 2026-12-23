@@ -1338,40 +1338,47 @@ function transferRsync(
                 dep_pct=${2%\%}
                 case $dep_pct in (*[!0-9]*|'') continue;; esac
                 dep_time=$((SECONDS - dep_start))
-                if [ -z "$dep_total" ]; then
+                dep_known=$dep_total
+                if [ "${dep_total:-0}" -gt 0 ]; then
+                    # 325.44M → 325440000 : --human-readable compte en milliers. L'écriture
+                    # dépend de la version de rsync (300.00K en 3.5.0, 300KB en 3.5.2) : le
+                    # « B » est retiré, les décimales sont ramenées à trois, soit des
+                    # millièmes d'unité.
+                    dep_done=${1%B}
+                    case $dep_done in
+                        *[Kk]) dep_mult=1 ;;
+                        *M) dep_mult=1000 ;;
+                        *G) dep_mult=1000000 ;;
+                        *T) dep_mult=1000000000 ;;
+                        *) dep_mult=0 ;;
+                    esac
+                    if [ "$dep_mult" -gt 0 ]; then
+                        dep_done=${dep_done%?}
+                        case $dep_done in
+                            *[.,]*) dep_dec=${dep_done#*[.,]}000 ;;
+                            *) dep_dec=000 ;;
+                        esac
+                        dep_done=${dep_done%%[.,]*}${dep_dec:0:3}
+                    else
+                        dep_done=${dep_done//[.,]/}
+                        dep_mult=1
+                    fi
+                    case $dep_done in
+                        # Écriture inconnue : la quantité telle quelle, sans pourcentage.
+                        *[!0-9]*|'') dep_known= ;;
+                        *)
+                            dep_pct=$((10#$dep_done * dep_mult * 100 / dep_total))
+                            if [ "$dep_pct" -gt 100 ]; then dep_pct=100; fi
+                            ;;
+                    esac
+                fi
+                if [ -z "$dep_known" ]; then
                     # Volume inconnu : ni pourcentage ni temps restant. Sans terminal,
                     # un palier toutes les 30 secondes.
                     dep_step=$((dep_time / 3))
                     printf -v dep_text '%s transférés (%s, en %d:%02d:%02d)' "$1" "$3" \
                         $((dep_time / 3600)) $((dep_time % 3600 / 60)) $((dep_time % 60))
                 else
-                    if [ "$dep_total" -gt 0 ]; then
-                        # 325.44M → 325440000 : --human-readable compte en milliers. Le
-                        # nombre de décimales dépend de la version de rsync (300.00K ou
-                        # 300K) : elles sont ramenées à trois, soit des millièmes d'unité.
-                        case $1 in
-                            *K) dep_mult=1 ;;
-                            *M) dep_mult=1000 ;;
-                            *G) dep_mult=1000000 ;;
-                            *T) dep_mult=1000000000 ;;
-                            *) dep_mult=0 ;;
-                        esac
-                        dep_done=${1%[KMGT]}
-                        if [ "$dep_mult" -gt 0 ]; then
-                            case $dep_done in
-                                *[.,]*) dep_dec=${dep_done#*[.,]}000 ;;
-                                *) dep_dec=000 ;;
-                            esac
-                            dep_done=${dep_done%%[.,]*}${dep_dec:0:3}
-                        else
-                            dep_done=${dep_done//[.,]/}
-                            dep_mult=1
-                        fi
-                        case $dep_done in (*[!0-9]*|'') continue;; esac
-                        dep_done=$((10#$dep_done * dep_mult))
-                        dep_pct=$((dep_done * 100 / dep_total))
-                        if [ "$dep_pct" -gt 100 ]; then dep_pct=100; fi
-                    fi
                     dep_step=$dep_pct
                     printf -v dep_text '%d%% transférés (%s, %s' "$dep_pct" "$1" "$3"
                     if [ "$dep_pct" -gt 0 ] && [ "$dep_time" -gt 0 ]; then
