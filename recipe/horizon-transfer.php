@@ -1346,17 +1346,27 @@ function transferRsync(
                         $((dep_time / 3600)) $((dep_time % 3600 / 60)) $((dep_time % 60))
                 else
                     if [ "$dep_total" -gt 0 ]; then
-                        # 325.44M → 325440000 : --human-readable compte en milliers, avec
-                        # toujours deux décimales derrière une unité.
-                        dep_done=${1//[.,]/}
+                        # 325.44M → 325440000 : --human-readable compte en milliers. Le
+                        # nombre de décimales dépend de la version de rsync (300.00K ou
+                        # 300K) : elles sont ramenées à trois, soit des millièmes d'unité.
                         case $1 in
-                            *K) dep_mult=10 ;;
-                            *M) dep_mult=10000 ;;
-                            *G) dep_mult=10000000 ;;
-                            *T) dep_mult=10000000000 ;;
-                            *) dep_mult=1 ;;
+                            *K) dep_mult=1 ;;
+                            *M) dep_mult=1000 ;;
+                            *G) dep_mult=1000000 ;;
+                            *T) dep_mult=1000000000 ;;
+                            *) dep_mult=0 ;;
                         esac
-                        dep_done=${dep_done%[KMGT]}
+                        dep_done=${1%[KMGT]}
+                        if [ "$dep_mult" -gt 0 ]; then
+                            case $dep_done in
+                                *[.,]*) dep_dec=${dep_done#*[.,]}000 ;;
+                                *) dep_dec=000 ;;
+                            esac
+                            dep_done=${dep_done%%[.,]*}${dep_dec:0:3}
+                        else
+                            dep_done=${dep_done//[.,]/}
+                            dep_mult=1
+                        fi
                         case $dep_done in (*[!0-9]*|'') continue;; esac
                         dep_done=$((10#$dep_done * dep_mult))
                         dep_pct=$((dep_done * 100 / dep_total))

@@ -236,6 +236,19 @@ cas('transferRsync : pourcentage et temps restant d\'après le volume à copier 
     absent('temps écoulé de rsync ignoré', $sortie, '0:00:29');
 });
 
+cas('transferRsync : tailles de rsync avec ou sans décimales (exécution réelle du script)', static function (): void {
+    list($prod, $staging) = rsyncMemeServeur();
+    $capture = null;
+    $tailles = array('300.00K' => 300000, '300K' => 300000, '1.6M' => 1600000, '1,60M' => 1600000, '2G' => 2000000000, '1.05T' => 1050000000000, '1,234' => 1234, '999' => 999);
+
+    foreach ($tailles as $affichee => $octets) {
+        Shell::reinitialiser();
+        Shell::quand('/--info=progress2/', rsyncSimule("printf '%s\\r' '  $affichee   4%   10.61MB/s    0:00:29'", $capture));
+        transferRsync($prod, '/p/', $staging, '/s/', array(), $octets * 2);
+        contient((string) $affichee, (string) $capture, "… 50% transférés ($affichee, 10.61MB/s)");
+    }
+});
+
 cas('transferRsync : dossier au volume inconnu, aucun pourcentage ; fichier seul, celui de rsync', static function (): void {
     list($prod, $staging) = rsyncMemeServeur();
     $capture = null;
@@ -267,7 +280,8 @@ cas('transferRsync : 100 % à la fin malgré les fichiers écartés (rsync réel
     $apercu = transferRsyncPreview(null, "$d/a/", null, "$d/b/", array_merge($options, array('--stats')));
     verifie('volume à copier', $apercu['bytes'] ?? null, 300000);
     transferRsync(null, "$d/a/", null, "$d/b/", $options, $apercu['bytes']);
-    contient('100 %', (string) $capture, '… 100% transférés (300.00K');
+    // « 300.00K » ou « 300K » selon la version de rsync.
+    verifie('100 %', preg_match('#… 100% transférés \(300(\.0+)?K,#', (string) $capture), 1);
     vrai('gros fichier écarté', !is_file("$d/b/gros.zip"));
 });
 
